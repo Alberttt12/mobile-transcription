@@ -22,12 +22,31 @@ export interface LiveTranscriberOptions {
   clientFactory?: (apiKey: string) => GoogleGenAI;
   /** Override 9m15s proactive socket rotation interval for testing */
   rotateIntervalMs?: number;
+  /** Override final flush max wait timeout (ms) for testing */
+  finalFlushMaxWaitMs?: number;
+}
+
+interface RawTranscriptionWire {
+  text?: string;
+  languageCode?: string;
+  language_code?: string;
+}
+
+interface RawServerContentWire {
+  interimInputTranscription?: RawTranscriptionWire;
+  interim_input_transcription?: RawTranscriptionWire;
+  inputTranscription?: RawTranscriptionWire;
+  input_transcription?: RawTranscriptionWire;
+  turnComplete?: boolean;
+  turn_complete?: boolean;
+  generationComplete?: boolean;
+  generation_complete?: boolean;
 }
 
 const LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live';
 // Gemini 3.5 Transcribe Live sessions last up to 10 minutes; proactively hot-swap at 9m15s with zero audio drop
 const DEFAULT_ROTATE_INTERVAL_MS = 9.25 * 60 * 1000;
-const FINAL_FLUSH_MAX_WAIT_MS = 700;
+const DEFAULT_FINAL_FLUSH_MAX_WAIT_MS = 1400;
 const QUIET_SETTLE_AFTER_EVENT_MS = 180;
 
 export class GeminiLiveTranscriber {
@@ -35,12 +54,12 @@ export class GeminiLiveTranscriber {
   private readonly customVocabulary: string[];
   private readonly callbacks: LiveTranscriberCallbacks;
   private readonly rotateIntervalMs: number;
+  private readonly finalFlushMaxWaitMs: number;
 
   private activeSession: Session | null = null;
   private isActiveSetupComplete = false;
   private isStopping = false;
   private isRotating = false;
-  private resumeHandle: string | undefined;
   private latestInterimText = '';
   private rotationTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRotationChunks: string[] = [];
@@ -62,11 +81,14 @@ export class GeminiLiveTranscriber {
       .slice(0, 100);
     this.callbacks = options.callbacks;
     this.rotateIntervalMs = options.rotateIntervalMs ?? DEFAULT_ROTATE_INTERVAL_MS;
+    this.finalFlushMaxWaitMs =
+      options.finalFlushMaxWaitMs ?? DEFAULT_FINAL_FLUSH_MAX_WAIT_MS;
   }
 
   /**
-   * Opens the Gemini Live WebSocket and resolves strictly AFTER setupComplete arrives,
-   * preventing premature audio chunks from cancelling short sessions.
+   * Opens the Gemini Live WebSocket and resolves strictly AFTER both `session` is returned
+   * AND `setupComplete` has been received (compatible whether the SDK fires `onmessage(setupComplete)`
+   * synchronously before resolving `connect()` or asynchronously after).
    */
   async connect(): Promise<void> {
     this.isStopping = false;
@@ -80,6 +102,7 @@ export class GeminiLiveTranscriber {
   private openConfiguredSession(isPrimaryBoot: boolean): Promise<{ session: Session }> {
     return new Promise<{ session: Session }>((resolve, reject) => {
       let settled = false;
+      let gotSetupComplete = false;
       let openedSession: Session | null = null;
 
       const setupTimeout = setTimeout(() => {
@@ -88,6 +111,18 @@ export class GeminiLiveTranscriber {
           reject(new Error('Gemini Live WebSocket 握手逾時，請檢查網路或 API Key。'));
         }
       }, 8000);
+
+      const tryResolveIfReady = () => {
+        if (settled || !openedSession) return;
+        const sessionHasSetup = Boolean(
+          (openedSession as unknown as { setupComplete?: unknown }).setupComplete
+        );
+        if (gotSetupComplete || sessionHasSetup) {
+          settled = true;
+          clearTimeout(setupTimeout);
+          resolve({ session: openedSession });
+        }
+      };
 
       this.ai.live
         .connect({
@@ -100,29 +135,16 @@ export class GeminiLiveTranscriber {
                 ? { customVocabulary: this.customVocabulary }
                 : {}),
             },
-            sessionResumption: this.resumeHandle
-              ? { handle: this.resumeHandle }
-              : {},
-            contextWindowCompression: {
-              slidingWindow: {},
-            },
           },
           callbacks: {
             onopen: () => {
-              // Wait for server setupComplete message before sending audio chunks
+              // Wait for server setupComplete before sending audio chunks
             },
             onmessage: (msg: LiveServerMessage) => {
-              if (msg.setupComplete && !settled) {
-                settled = true;
-                clearTimeout(setupTimeout);
-                if (openedSession) {
-                  resolve({ session: openedSession });
-                } else {
-                  // Handle synchronous callback edge case where connect promise resolves on microtask
-                  queueMicrotask(() => {
-                    if (openedSession) resolve({ session: openedSession });
-                  });
-                }
+              const rawMsg = msg as unknown as Record<string, unknown>;
+              if (msg.setupComplete || rawMsg['setup_complete']) {
+                gotSetupComplete = true;
+                tryResolveIfReady();
               }
               this.handleServerMessage(msg);
             },
@@ -139,11 +161,14 @@ export class GeminiLiveTranscriber {
                 this.callbacks.onError(new Error(message));
               }
             },
-            onclose: () => {
+            onclose: (closeEv?: CloseEvent) => {
               if (!settled) {
                 settled = true;
                 clearTimeout(setupTimeout);
-                reject(new Error('Gemini Live 連線於初始化完成前關閉，請檢查 API Key 權限。'));
+                const reason = closeEv?.reason ? ` (${closeEv.reason})` : '';
+                reject(
+                  new Error(`Gemini Live 連線於初始化完成前關閉${reason}，請檢查 API Key 權限。`)
+                );
                 return;
               }
               // Unexpected mid-recording drop on long calls: seamlessly recover
@@ -155,6 +180,7 @@ export class GeminiLiveTranscriber {
         })
         .then((session) => {
           openedSession = session;
+          tryResolveIfReady();
         })
         .catch((err: unknown) => {
           if (!settled) {
@@ -167,37 +193,43 @@ export class GeminiLiveTranscriber {
   }
 
   private handleServerMessage(msg: LiveServerMessage): void {
-    if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
-      this.resumeHandle = msg.sessionResumptionUpdate.newHandle;
-    }
-
-    if (msg.goAway && !this.isStopping && !this.isRotating) {
+    const rawMsg = msg as unknown as Record<string, unknown>;
+    if ((msg.goAway || rawMsg['go_away']) && !this.isStopping && !this.isRotating) {
       void this.hotSwapSession('長會議滿 10 分鐘自動無縫切換通道⋯');
     }
 
-    const content = msg.serverContent;
+    const content = (msg.serverContent ??
+      rawMsg['server_content']) as RawServerContentWire | undefined;
     if (!content) return;
 
-    if (content.interimInputTranscription?.text !== undefined) {
-      const interim = content.interimInputTranscription.text.trim();
+    const interimObj =
+      content.interimInputTranscription ?? content.interim_input_transcription;
+    if (interimObj?.text !== undefined) {
+      const interim = interimObj.text.trim();
       if (interim) {
         this.latestInterimText = interim;
         this.callbacks.onInterimTranscript(interim);
       }
     }
 
-    if (content.inputTranscription?.text !== undefined) {
-      const finalized = content.inputTranscription.text.trim();
+    const finalObj = content.inputTranscription ?? content.input_transcription;
+    if (finalObj?.text !== undefined) {
+      const finalized = finalObj.text.trim();
       this.latestInterimText = '';
       this.callbacks.onInterimTranscript('');
       if (finalized) {
         this.callbacks.onFinalSegment(
           finalized,
-          content.inputTranscription.languageCode
+          finalObj.languageCode ?? finalObj.language_code
         );
       }
       this.flushSignalCallback?.();
-    } else if (content.turnComplete || content.generationComplete) {
+    } else if (
+      content.turnComplete ||
+      content.turn_complete ||
+      content.generationComplete ||
+      content.generation_complete
+    ) {
       this.flushSignalCallback?.();
     }
   }
@@ -228,7 +260,6 @@ export class GeminiLiveTranscriber {
       this.activeSession = nextSession;
       this.isActiveSetupComplete = true;
 
-      // Flush any chunks captured while previous socket had already closed
       while (this.pendingRotationChunks.length > 0) {
         const buffered = this.pendingRotationChunks.shift();
         if (buffered) {
@@ -245,7 +276,7 @@ export class GeminiLiveTranscriber {
             } catch {
               // Ignore close error on retiring socket
             }
-          }, 600);
+          }, 800);
         } catch {
           // Ignore if retiring socket already closed
         }
@@ -271,7 +302,7 @@ export class GeminiLiveTranscriber {
     if (this.isStopping) return;
 
     if (!this.activeSession || !this.isActiveSetupComplete) {
-      if (this.pendingRotationChunks.length < 50) {
+      if (this.pendingRotationChunks.length < 60) {
         this.pendingRotationChunks.push(base64Pcm);
       }
       return;
@@ -285,7 +316,7 @@ export class GeminiLiveTranscriber {
         },
       });
     } catch {
-      if (this.pendingRotationChunks.length < 50) {
+      if (this.pendingRotationChunks.length < 60) {
         this.pendingRotationChunks.push(base64Pcm);
       }
     }
@@ -294,7 +325,7 @@ export class GeminiLiveTranscriber {
   /**
    * Triggered when the user taps Stop:
    * 1. Sends audioStreamEnd: true to bypass the 800ms VAD silence wait.
-   * 2. Waits up to 700ms max (or 180ms settle after final inputTranscription) so silent endings never hang.
+   * 2. Settles 180ms after the final inputTranscription arrives (or max finalFlushMaxWaitMs on silent tail).
    * 3. Promotes any uncommitted interim hypothesis so trailing words are preserved.
    */
   async stopAndFlush(): Promise<void> {
@@ -329,7 +360,7 @@ export class GeminiLiveTranscriber {
 
     await Promise.race([
       drainPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, FINAL_FLUSH_MAX_WAIT_MS)),
+      new Promise<void>((resolve) => setTimeout(resolve, this.finalFlushMaxWaitMs)),
     ]);
 
     this.flushSignalCallback = null;

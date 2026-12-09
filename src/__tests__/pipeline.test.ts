@@ -1,7 +1,10 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { GoogleGenAI, LiveCallbacks, LiveServerMessage, Session } from '@google/genai';
-import { PreConnectRingBuffer } from '../services/audioCapture';
+import {
+  encodePcmChunksToWavBase64,
+  PreConnectRingBuffer,
+} from '../services/audioCapture';
 import { ParallelTranslationQueue } from '../services/geminiTextService';
 import { GeminiLiveTranscriber } from '../services/liveTranscriber';
 import {
@@ -107,6 +110,7 @@ describe('GeminiLiveTranscriber (<700ms Fast Finalization & 10-Min Proactive Rot
     const transcriber = new GeminiLiveTranscriber({
       apiKey: 'test-key',
       customVocabulary: ['Antigravity', 'FlashNote'],
+      finalFlushMaxWaitMs: 700,
       clientFactory: () => mockClient,
       callbacks: {
         onSetupReady: () => {
@@ -157,6 +161,57 @@ describe('GeminiLiveTranscriber (<700ms Fast Finalization & 10-Min Proactive Rot
       'trailing unspoken flush',
     ]);
     expect(interims.length).toBeGreaterThan(0);
+  });
+
+  it('resolves connect() immediately without deadlock when @google/genai v3.8 fires onmessage(setupComplete) synchronously BEFORE returning session', async () => {
+    let setupReady = false;
+    const realSdkBehaviorMock = {
+      live: {
+        connect: async (params: { callbacks: LiveCallbacks }) => {
+          const session = {
+            setupComplete: { sessionId: 'sync-sess' },
+            sendRealtimeInput: () => {},
+            close: () => {},
+          } as unknown as Session;
+          // Replicate exact @google/genai v3.8.0 order: await internal promise -> fire onmessage(setupComplete) -> return session
+          await Promise.resolve();
+          params.callbacks.onmessage({
+            setupComplete: { sessionId: 'sync-sess' },
+          } as unknown as LiveServerMessage);
+          return session;
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      clientFactory: () => realSdkBehaviorMock,
+      callbacks: {
+        onSetupReady: () => {
+          setupReady = true;
+        },
+        onInterimTranscript: () => {},
+        onFinalSegment: () => {},
+        onError: () => {},
+      },
+    });
+
+    const t0 = performance.now();
+    await transcriber.connect();
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(setupReady).toBe(true);
+    transcriber.close();
+  });
+
+  it('encodes valid 16kHz 16-bit mono RIFF WAV Base64 for short-clip fallback', () => {
+    const chunk1 = new Int16Array([100, -100, 200, -200]);
+    const chunk2 = new Int16Array([300, -300]);
+    const b64 = encodePcmChunksToWavBase64([chunk1, chunk2], 16000);
+    const raw = atob(b64);
+    expect(raw.length).toBe(44 + 6 * 2);
+    expect(raw.slice(0, 4)).toBe('RIFF');
+    expect(raw.slice(8, 12)).toBe('WAVE');
+    expect(raw.slice(36, 40)).toBe('data');
   });
 
   it('proactively hot-swaps Live WebSocket before 10-minute session cap without dropping audio', async () => {

@@ -37,6 +37,45 @@ export async function verifyGeminiApiKey(apiKey: string): Promise<void> {
 }
 
 /**
+ * Safety-net fallback: if the user recorded a very short voice clip (<2s) or experienced
+ * a WebSocket hiccup so Live streaming emitted 0 segments despite audible mic energy,
+ * extracts the exact verbatim transcript directly from the in-memory WAV buffer in ~1s.
+ */
+export async function transcribeWavFallbackFast(params: {
+  apiKey: string;
+  wavBase64: string;
+  customVocabulary?: string;
+}): Promise<string> {
+  const { apiKey, wavBase64, customVocabulary } = params;
+  const ai = createClient(apiKey);
+  const vocabHint = customVocabulary?.trim()
+    ? `\n專有名詞提示：${customVocabulary.trim()}`
+    : '';
+
+  const response = await ai.models.generateContent({
+    model: FAST_TEXT_MODEL,
+    contents: [
+      {
+        inlineData: {
+          mimeType: 'audio/wav',
+          data: wavBase64,
+        },
+      },
+      {
+        text: `請將這段語音忠實轉為逐字稿（保留原語言或中英夾雜，不要翻譯、不要加標題或說明；若完全只有背景雜音無任何人聲，請只回覆空白字串）。${vocabHint}`,
+      },
+    ],
+    config: {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+
+  return (response.text ?? '').trim();
+}
+
+/**
  * Translates a single finalized utterance into polished TargetLanguage (default: 繁體中文)
  * while recording is still active, using preceding utterances for terminology consistency.
  */

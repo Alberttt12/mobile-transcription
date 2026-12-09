@@ -14,6 +14,7 @@ import {
   ParallelTranslationQueue,
   streamFollowUpAnswer,
   streamStructuredSummary,
+  transcribeWavFallbackFast,
   translateUtteranceFast,
 } from './services/geminiTextService';
 import { GeminiLiveTranscriber } from './services/liveTranscriber';
@@ -411,7 +412,10 @@ export const App: React.FC = () => {
     }, 80);
 
     try {
-      await audioCaptureRef.current?.stop();
+      const activeCapture = audioCaptureRef.current;
+      const fallbackWavBase64 = activeCapture?.exportFallbackWavBase64() ?? null;
+      await activeCapture?.stop();
+      activeCapture?.clearFallbackBuffer();
       audioCaptureRef.current = null;
       ringBufferRef.current.clear();
 
@@ -420,9 +424,33 @@ export const App: React.FC = () => {
         transcriberRef.current = null;
       }
 
+      const apiKey = settingsRef.current.apiKey.trim();
+
+      // Safety net: if Live stream produced 0 segments on an ultra-short clip despite audible voice,
+      // transcribe directly from the in-memory WAV buffer in ~1s so no speech is ever lost!
+      if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
+        const recoveredText = await transcribeWavFallbackFast({
+          apiKey,
+          wavBase64: fallbackWavBase64,
+          customVocabulary: settingsRef.current.customVocabulary,
+        });
+        if (recoveredText) {
+          const recoveredSeg: TranscriptSegment = {
+            id: crypto.randomUUID(),
+            timestampMs: 0,
+            formattedTime: '00:00',
+            verbatimText: recoveredText,
+            translatedText: '',
+            translationStatus: 'pending',
+          };
+          segmentsRef.current = [recoveredSeg];
+          setSegments([recoveredSeg]);
+          enqueueSegmentTranslation(recoveredSeg);
+        }
+      }
+
       const stopToTranscriptMs = Math.round(performance.now() - tStop);
       const currentTemplate = summaryTemplate;
-      const apiKey = settingsRef.current.apiKey.trim();
 
       let finalSummary = '';
       await Promise.all([
@@ -464,7 +492,13 @@ export const App: React.FC = () => {
       clearInterval(stopwatchTimer);
       setIsSummarizing(false);
     }
-  }, [clearDemoTimers, isDemoSession, persistCurrentRecord, summaryTemplate]);
+  }, [
+    clearDemoTimers,
+    enqueueSegmentTranslation,
+    isDemoSession,
+    persistCurrentRecord,
+    summaryTemplate,
+  ]);
 
   const handleRunInteractiveDemo = useCallback(() => {
     resetSessionWorkspace();
