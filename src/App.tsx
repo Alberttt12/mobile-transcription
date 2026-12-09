@@ -50,8 +50,10 @@ function deriveSessionTitle(
 ): string {
   const summaryLines = summaryMarkdown
     .split('\n')
-    .map((l) => l.replace(/^[-*•#\s]+/, '').trim())
-    .filter((l) => l && !l.includes('TL;DR') && !l.includes('核心') && !l.includes('待辦'));
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+    .map((l) => l.replace(/^[-*•\s]+/, '').trim())
+    .filter(Boolean);
 
   const candidate =
     summaryLines[0] ||
@@ -367,15 +369,17 @@ export const App: React.FC = () => {
       setPhase('FINALIZING');
       setActiveTab('summary');
       setIsSummarizing(true);
-      const demoSummary = `### 💡 一句話核心 (TL;DR)
-- 確認行動版語音方案改用 **Gemini 3.5 Transcribe Live** 搭配邊錄邊翻架構，將停止後的總等待時間壓低至 **2 秒內**。
+      const demoSummary = `### 💡 主要重點
+- 行動端錄音架構採用 **Gemini 3.5 Transcribe Live** 即時串流，停止後 **2 秒內**完成全套輸出。
+- 透過「邊錄邊逐句翻譯」機制，解決長演講或課堂錄音結束後等待全文翻譯的時間瓶頸。
 
-### 📌 核心重點與決策
-- **[00:02]** 傳統錄完才整檔上傳超過 2 分鐘就會突破 5 秒上限，改為 100ms PCM WebSocket 串流解決上傳瓶頸。
-- **[00:05]** 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步翻譯成繁體中文，按下停止無需重頭翻譯全文。
+### 📌 關鍵觀點與知識脈絡
+- **[00:01]** 傳統錄完才整檔上傳超過 2 分鐘就會突破 5 秒上限，改用 100ms PCM WebSocket 串流徹底消除上傳等待。
+- **[00:03]** 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步整理為繁體中文，兼顧原音忠實度與閱讀流暢度。
 
-### ✅ 待辦與後續行動 (Action Items)
-- 部署靜態 PWA 至 GitHub Pages HTTPS 網址並加入手機主畫面實測。`;
+### 🔍 重要專有名詞與數據
+- **16kHz 16-bit PCM**：Gemini Live API 最佳低延遲串流音訊規格。
+- **< 5 秒目標**：停止錄音後完成最後一句收尾與全文重點條列的時間上限。`;
       setTimeout(async () => {
         setSummaryMarkdown(demoSummary);
         setIsSummarizing(false);

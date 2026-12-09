@@ -182,9 +182,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               })
             }
           >
-            <option value="meeting">會議與討論（結論 + 重點 + 待辦 Action Items）</option>
-            <option value="lecture">演講與課程（核心主旨 + 觀點脈絡 + 關鍵數據）</option>
-            <option value="memo">隨手靈感筆記（核心想法 + 脈絡整理 + 下一步）</option>
+            <option value="lecture">演講與課程（預設・條列主要重點 + 觀點脈絡 + 專有名詞數據）</option>
+            <option value="meeting">會議與討論（條列主要重點 + 決策細節 + 待辦 Action Items）</option>
+            <option value="memo">隨手靈感筆記（條列主要重點 + 脈絡整理 + 下一步）</option>
           </select>
         </div>
 

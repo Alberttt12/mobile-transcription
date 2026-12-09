@@ -11,6 +11,7 @@ import {
   clearAllSessionRecords,
   deleteSessionRecord,
   listSessionRecords,
+  loadAppSettings,
   resetDbConnectionForTests,
   saveSessionRecord,
 } from '../services/storage';
@@ -284,7 +285,7 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
           translationStatus: 'done',
         },
       ],
-      summaryMarkdown: '### 💡 一句話核心 (TL;DR)\n- 下週二發佈 v2 版本。',
+      summaryMarkdown: '### 💡 主要重點\n- 下週二發佈 v2 版本。',
       chatMessages: [
         { id: 'c1', role: 'user', content: '什麼時候發佈？', createdAt: 1700000002000 },
         { id: 'c2', role: 'assistant', content: '下週二 [00:02]。', createdAt: 1700000003000 },
@@ -319,5 +320,22 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
     const afterDelete = await listSessionRecords();
     expect(afterDelete).toHaveLength(1);
     expect(afterDelete[0].id).toBe('rec-1');
+  });
+
+  it('defaults summary template to lecture (演講與課程) and migrates pre-existing v1 settings while preserving apiKey', () => {
+    localStorage.clear();
+    localStorage.setItem(
+      'flashnote_app_settings_v1',
+      JSON.stringify({
+        apiKey: 'AIzaTestKey123',
+        targetLanguage: '繁體中文',
+        defaultTemplate: 'meeting',
+        customVocabulary: 'Gemini',
+      })
+    );
+
+    const migrated = loadAppSettings();
+    expect(migrated.apiKey).toBe('AIzaTestKey123');
+    expect(migrated.defaultTemplate).toBe('lecture');
   });
 });

@@ -56,30 +56,44 @@ export async function clearAllSessionRecords(): Promise<void> {
   await db.clear(STORE_SESSIONS);
 }
 
+const LECTURE_DEFAULT_MIGRATED_KEY = 'flashnote_default_lecture_migrated_v2';
+
 export const DEFAULT_SETTINGS: AppSettings = {
   apiKey: '',
   targetLanguage: '繁體中文',
-  defaultTemplate: 'meeting',
+  defaultTemplate: 'lecture',
   customVocabulary: '',
 };
 
 export function loadAppSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
+    if (!raw) {
+      localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
+      return { ...DEFAULT_SETTINGS };
+    }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return {
+    const alreadyMigrated = localStorage.getItem(LECTURE_DEFAULT_MIGRATED_KEY) === '1';
+    const nextSettings: AppSettings = {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
       targetLanguage: parsed.targetLanguage ?? '繁體中文',
-      defaultTemplate: parsed.defaultTemplate ?? 'meeting',
+      defaultTemplate: alreadyMigrated
+        ? parsed.defaultTemplate ?? 'lecture'
+        : 'lecture',
       customVocabulary:
         typeof parsed.customVocabulary === 'string' ? parsed.customVocabulary : '',
     };
+    if (!alreadyMigrated) {
+      localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nextSettings));
+    }
+    return nextSettings;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
 }
 
 export function saveAppSettings(settings: AppSettings): void {
+  localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
   localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
 }

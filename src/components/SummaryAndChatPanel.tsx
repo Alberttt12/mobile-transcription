@@ -15,8 +15,8 @@ interface SummaryAndChatPanelProps {
 }
 
 const TEMPLATES: Array<{ id: SummaryTemplate; label: string }> = [
-  { id: 'meeting', label: '會議與討論' },
   { id: 'lecture', label: '演講與課程' },
+  { id: 'meeting', label: '會議與討論' },
   { id: 'memo', label: '隨手靈感' },
 ];
 
