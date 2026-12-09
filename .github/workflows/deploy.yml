@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/flashnote-pwa
   workflow_dispatch:
 
 permissions:
