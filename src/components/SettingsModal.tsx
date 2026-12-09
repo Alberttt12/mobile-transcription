@@ -210,6 +210,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <button id="btn-save-settings" type="submit" className="solid-btn">
           儲存設定
         </button>
+
+        {(window.location.hostname === 'localhost' ||
+          window.location.hostname === '127.0.0.1') && (
+          <a
+            id="link-download-source-zip"
+            href="./mobile-transcription-source.zip"
+            download="mobile-transcription-source.zip"
+            className="subtle-link"
+            style={{ textAlign: 'center', marginTop: '0.15rem' }}
+          >
+            下載完整專案原始碼包 (.zip，供本機一鍵上傳 GitHub)
+          </a>
+        )}
       </form>
     </div>
   );
