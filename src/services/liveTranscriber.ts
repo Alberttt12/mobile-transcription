@@ -16,6 +16,7 @@ export interface LiveTranscriberCallbacks {
 
 export interface LiveTranscriberOptions {
   apiKey: string;
+  languageCodes?: string[];
   customVocabulary?: string[];
   callbacks: LiveTranscriberCallbacks;
   /** Injectable client factory for unit testing */
@@ -51,6 +52,7 @@ const QUIET_SETTLE_AFTER_EVENT_MS = 180;
 
 export class GeminiLiveTranscriber {
   private readonly ai: GoogleGenAI;
+  private readonly languageCodes: string[];
   private readonly customVocabulary: string[];
   private readonly callbacks: LiveTranscriberCallbacks;
   private readonly rotateIntervalMs: number;
@@ -75,6 +77,9 @@ export class GeminiLiveTranscriber {
           httpOptions: { apiVersion: 'v1beta' },
         }));
     this.ai = factory(options.apiKey);
+    this.languageCodes = (options.languageCodes ?? [])
+      .map((code) => code.trim())
+      .filter(Boolean);
     this.customVocabulary = (options.customVocabulary ?? [])
       .map((term) => term.trim())
       .filter(Boolean)
@@ -131,6 +136,9 @@ export class GeminiLiveTranscriber {
             responseModalities: [Modality.TEXT],
             inputAudioTranscription: {
               mode: AudioTranscriptionConfigMode.VERBATIM,
+              ...(this.languageCodes.length > 0
+                ? { languageCodes: this.languageCodes }
+                : {}),
               ...(this.customVocabulary.length > 0
                 ? { customVocabulary: this.customVocabulary }
                 : {}),

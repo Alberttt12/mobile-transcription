@@ -1,6 +1,10 @@
 import React from 'react';
 import { Download, Mic, Plus, Share2, ShieldCheck, Square } from 'lucide-react';
-import type { RecorderPhase } from '../types/recording';
+import {
+  getInputLanguageLabel,
+  type InputLanguageMode,
+  type RecorderPhase,
+} from '../types/recording';
 import { formatElapsedTimestamp } from '../utils/pcmUtils';
 
 interface RecorderDockProps {
@@ -9,12 +13,21 @@ interface RecorderDockProps {
   audioRms: number;
   isWakeLockActive: boolean;
   hasContent: boolean;
+  inputLanguage: InputLanguageMode;
+  onChangeInputLanguage: (mode: InputLanguageMode) => void;
   onStartRecording: () => void;
   onStopRecording: () => void;
   onNewSession: () => void;
   onShareReport: () => void;
   onDownloadMarkdown: () => void;
 }
+
+const INPUT_LANG_OPTIONS: Array<{ id: InputLanguageMode; label: string }> = [
+  { id: 'en-US', label: '英文 EN' },
+  { id: 'de-DE', label: '德文 DE' },
+  { id: 'en-de', label: '英+德' },
+  { id: 'auto', label: '自動' },
+];
 
 const BAR_WEIGHTS = [
   0.35, 0.5, 0.72, 0.45, 0.9, 0.65, 1.0, 0.8, 0.55, 0.95, 0.7, 0.88, 0.6, 0.92,
@@ -27,6 +40,8 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
   audioRms,
   isWakeLockActive,
   hasContent,
+  inputLanguage,
+  onChangeInputLanguage,
   onStartRecording,
   onStopRecording,
   onNewSession,
@@ -43,28 +58,58 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
           <span className="timer-readout" id="recorder-timer-readout">
             {formatElapsedTimestamp(elapsedMs)}
           </span>
+          {isActive && (
+            <span className="wake-badge">
+              收音：{getInputLanguageLabel(inputLanguage)}
+            </span>
+          )}
           {isActive && isWakeLockActive && (
             <span className="wake-badge" title="螢幕防休眠保護已啟用">
               <ShieldCheck size={12} />
-              螢幕常亮中
+              常亮
             </span>
           )}
         </div>
 
-        <div className="waveform-bars" aria-hidden="true">
-          {BAR_WEIGHTS.map((w, idx) => {
-            const level = isActive ? Math.max(0.16, Math.min(1, audioRms * w * 1.35)) : 0.16;
-            const heightPx = Math.round(4 + level * 18);
-            const isHot = isActive && level > 0.36;
-            return (
-              <span
-                key={idx}
-                className={`wave-bar ${isHot ? 'is-hot' : ''}`}
-                style={{ height: `${heightPx}px` }}
-              />
-            );
-          })}
-        </div>
+        {isActive ? (
+          <div className="waveform-bars" aria-hidden="true">
+            {BAR_WEIGHTS.map((w, idx) => {
+              const level = Math.max(0.16, Math.min(1, audioRms * w * 1.35));
+              const heightPx = Math.round(4 + level * 18);
+              const isHot = level > 0.36;
+              return (
+                <span
+                  key={idx}
+                  className={`wave-bar ${isHot ? 'is-hot' : ''}`}
+                  style={{ height: `${heightPx}px` }}
+                />
+              );
+            })}
+          </div>
+        ) : (
+          <div
+            className="input-lang-switcher"
+            role="radiogroup"
+            aria-label="選擇主要語音輸入語言"
+          >
+            {INPUT_LANG_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                id={`btn-input-lang-${opt.id}`}
+                type="button"
+                role="radio"
+                aria-checked={inputLanguage === opt.id}
+                disabled={isFinalizing}
+                className={`input-lang-btn ${
+                  inputLanguage === opt.id ? 'is-active' : ''
+                }`}
+                onClick={() => onChangeInputLanguage(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="dock-controls-row">

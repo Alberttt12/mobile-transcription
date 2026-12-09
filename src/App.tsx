@@ -26,15 +26,17 @@ import {
   saveAppSettings,
   saveSessionRecord,
 } from './services/storage';
-import type {
-  AppSettings,
-  ChatMessage,
-  LatencyMetrics,
-  RecorderPhase,
-  RecordingSessionRecord,
-  SummaryTemplate,
-  TranscriptSegment,
-  TranscriptViewMode,
+import {
+  resolveBcp47LanguageCodes,
+  type AppSettings,
+  type ChatMessage,
+  type InputLanguageMode,
+  type LatencyMetrics,
+  type RecorderPhase,
+  type RecordingSessionRecord,
+  type SummaryTemplate,
+  type TranscriptSegment,
+  type TranscriptViewMode,
 } from './types/recording';
 import {
   copyTextToClipboard,
@@ -184,6 +186,7 @@ export const App: React.FC = () => {
           deriveSessionTitle(currentSegments, currentSummary, createdAt),
         createdAt,
         durationMs: overrides?.durationMs ?? elapsedMs,
+        inputLanguage: settingsRef.current.inputLanguage,
         targetLanguage: settingsRef.current.targetLanguage,
         summaryTemplate: overrides?.summaryTemplate ?? summaryTemplate,
         segments: currentSegments,
@@ -221,6 +224,7 @@ export const App: React.FC = () => {
         const translated = await translateUtteranceFast({
           apiKey,
           verbatimText: seg.verbatimText,
+          inputLanguage: settingsRef.current.inputLanguage,
           targetLanguage: settingsRef.current.targetLanguage,
           recentContext,
         });
@@ -286,8 +290,13 @@ export const App: React.FC = () => {
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const languageCodes = resolveBcp47LanguageCodes(
+      settingsRef.current.inputLanguage
+    );
+
     const transcriber = new GeminiLiveTranscriber({
       apiKey,
+      languageCodes,
       customVocabulary: customVocab,
       callbacks: {
         onSetupReady: () => {
@@ -436,6 +445,7 @@ export const App: React.FC = () => {
         const recoveredText = await transcribeWavFallbackFast({
           apiKey,
           wavBase64: fallbackWavBase64,
+          inputLanguage: settingsRef.current.inputLanguage,
           customVocabulary: settingsRef.current.customVocabulary,
         });
         if (recoveredText) {
@@ -944,6 +954,12 @@ export const App: React.FC = () => {
         audioRms={audioRms}
         isWakeLockActive={isWakeLockActive}
         hasContent={hasContent}
+        inputLanguage={settings.inputLanguage}
+        onChangeInputLanguage={(nextMode: InputLanguageMode) => {
+          const updated: AppSettings = { ...settings, inputLanguage: nextMode };
+          setSettings(updated);
+          saveAppSettings(updated);
+        }}
         onStartRecording={handleStartRecording}
         onStopRecording={handleStopRecording}
         onNewSession={resetSessionWorkspace}

@@ -11,6 +11,8 @@ export type SummaryTemplate = 'meeting' | 'lecture' | 'memo';
 
 export type TargetLanguage = '繁體中文' | 'English' | '日本語' | '한국어';
 
+export type InputLanguageMode = 'en-US' | 'de-DE' | 'en-de' | 'auto';
+
 export interface TranscriptSegment {
   id: string;
   timestampMs: number;
@@ -38,6 +40,7 @@ export interface RecordingSessionRecord {
   title: string;
   createdAt: number;
   durationMs: number;
+  inputLanguage?: InputLanguageMode;
   targetLanguage: TargetLanguage;
   summaryTemplate: SummaryTemplate;
   segments: TranscriptSegment[];
@@ -48,7 +51,36 @@ export interface RecordingSessionRecord {
 
 export interface AppSettings {
   apiKey: string;
+  inputLanguage: InputLanguageMode;
   targetLanguage: TargetLanguage;
   defaultTemplate: SummaryTemplate;
   customVocabulary: string; // comma-separated domain terms
+}
+
+export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {
+  switch (mode) {
+    case 'en-US':
+      return ['en-US'];
+    case 'de-DE':
+      return ['de-DE'];
+    case 'en-de':
+      return ['en-US', 'de-DE'];
+    case 'auto':
+    default:
+      return [];
+  }
+}
+
+export function getInputLanguageLabel(mode: InputLanguageMode): string {
+  switch (mode) {
+    case 'en-US':
+      return '英文 (EN)';
+    case 'de-DE':
+      return '德文 (DE)';
+    case 'en-de':
+      return '英＋德';
+    case 'auto':
+    default:
+      return '自動偵測';
+  }
 }

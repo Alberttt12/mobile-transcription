@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, ExternalLink, X } from 'lucide-react';
 import type {
   AppSettings,
+  InputLanguageMode,
   SummaryTemplate,
   TargetLanguage,
 } from '../types/recording';
@@ -142,6 +143,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
           <p className="field-hint">
             音訊與文字皆由手機瀏覽器直連 Google 官方伺服器，零第三方伺服器中轉，確保最低延遲。
+          </p>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label" htmlFor="select-input-language">
+            主要聲音輸入語言（提高語音辨識準確率）
+          </label>
+          <select
+            id="select-input-language"
+            className="select-input"
+            value={draft.inputLanguage}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                inputLanguage: e.target.value as InputLanguageMode,
+              })
+            }
+          >
+            <option value="en-US">英文 English（en-US・鎖定英文模型偏置）</option>
+            <option value="de-DE">德文 Deutsch（de-DE・鎖定德文模型偏置）</option>
+            <option value="en-de">英德雙語穿插（en-US + de-DE）</option>
+            <option value="auto">自動偵測多國語言（Auto-detect）</option>
+          </select>
+          <p className="field-hint">
+            亦可直接於主畫面錄音鍵上方一鍵切換「英文 EN / 德文 DE」。指定語言可大幅減少雜音環境下的誤判。
           </p>
         </div>
 

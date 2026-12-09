@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   ChatMessage,
+  InputLanguageMode,
   SummaryTemplate,
   TargetLanguage,
   TranscriptSegment,
@@ -13,6 +14,19 @@ function createClient(apiKey: string): GoogleGenAI {
     apiKey,
     httpOptions: { apiVersion: 'v1beta' },
   });
+}
+
+function describeSourceLanguageHint(mode?: InputLanguageMode): string {
+  switch (mode) {
+    case 'en-US':
+      return '英文 (English)';
+    case 'de-DE':
+      return '德文 (Deutsch)';
+    case 'en-de':
+      return '英文與德文雙語 (English / Deutsch)';
+    default:
+      return '';
+  }
 }
 
 /**
@@ -44,10 +58,13 @@ export async function verifyGeminiApiKey(apiKey: string): Promise<void> {
 export async function transcribeWavFallbackFast(params: {
   apiKey: string;
   wavBase64: string;
+  inputLanguage?: InputLanguageMode;
   customVocabulary?: string;
 }): Promise<string> {
-  const { apiKey, wavBase64, customVocabulary } = params;
+  const { apiKey, wavBase64, inputLanguage, customVocabulary } = params;
   const ai = createClient(apiKey);
+  const langHintStr = describeSourceLanguageHint(inputLanguage);
+  const langHint = langHintStr ? `\n主要語音語言：${langHintStr}。` : '';
   const vocabHint = customVocabulary?.trim()
     ? `\n專有名詞提示：${customVocabulary.trim()}`
     : '';
@@ -62,7 +79,7 @@ export async function transcribeWavFallbackFast(params: {
         },
       },
       {
-        text: `請將這段語音忠實轉為逐字稿（保留原語言或中英夾雜，不要翻譯、不要加標題或說明；若完全只有背景雜音無任何人聲，請只回覆空白字串）。${vocabHint}`,
+        text: `請將這段語音忠實轉為逐字稿（保留原語言拼寫，不要翻譯、不要加標題或說明；若完全只有背景雜音無任何人聲，請只回覆空白字串）。${langHint}${vocabHint}`,
       },
     ],
     config: {
@@ -82,11 +99,15 @@ export async function transcribeWavFallbackFast(params: {
 export async function translateUtteranceFast(params: {
   apiKey: string;
   verbatimText: string;
+  inputLanguage?: InputLanguageMode;
   targetLanguage: TargetLanguage;
   recentContext: string[];
 }): Promise<string> {
-  const { apiKey, verbatimText, targetLanguage, recentContext } = params;
+  const { apiKey, verbatimText, inputLanguage, targetLanguage, recentContext } = params;
   const ai = createClient(apiKey);
+
+  const sourceHint = describeSourceLanguageHint(inputLanguage);
+  const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
 
   const contextBlock =
     recentContext.length > 0
@@ -98,8 +119,8 @@ export async function translateUtteranceFast(params: {
 
   const langInstruction =
     targetLanguage === '繁體中文'
-      ? '請將下方「當前語音原句」翻譯或順句整理為自然、通順的台灣慣用繁體中文。若原句包含口語贅詞（如 um, uh, like, 那個, 就是）請自動濾除；若原句已是繁體中文（或中英夾雜），請保留關鍵英文技術專有名詞並整理成乾淨通順的繁體中文句子。只輸出結果文字，不要加任何解釋或引號。'
-      : `Translate the "Current Utterance" below naturally and accurately into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns. Output ONLY the translated text with no quotes or explanation.`;
+      ? `請將下方「當前語音原句」${sourceClause}精準翻譯為自然、通順的台灣慣用繁體中文。若原句包含口語贅詞（如 um, uh, äh, ähm, also）請自動濾除，並精準處理學術或專業術語。只輸出結果文字，不要加任何解釋或引號。`
+      : `Translate the "Current Utterance"${sourceClause} below naturally and accurately into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns. Output ONLY the translated text with no quotes or explanation.`;
 
   const response = await ai.models.generateContent({
     model: FAST_TEXT_MODEL,

@@ -60,6 +60,7 @@ const LECTURE_DEFAULT_MIGRATED_KEY = 'flashnote_default_lecture_migrated_v2';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   apiKey: '',
+  inputLanguage: 'en-US',
   targetLanguage: '繁體中文',
   defaultTemplate: 'lecture',
   customVocabulary: '',
@@ -74,8 +75,17 @@ export function loadAppSettings(): AppSettings {
     }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const alreadyMigrated = localStorage.getItem(LECTURE_DEFAULT_MIGRATED_KEY) === '1';
+    const validInputLang =
+      parsed.inputLanguage === 'en-US' ||
+      parsed.inputLanguage === 'de-DE' ||
+      parsed.inputLanguage === 'en-de' ||
+      parsed.inputLanguage === 'auto'
+        ? parsed.inputLanguage
+        : 'en-US';
+
     const nextSettings: AppSettings = {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+      inputLanguage: validInputLang,
       targetLanguage: parsed.targetLanguage ?? '繁體中文',
       defaultTemplate: alreadyMigrated
         ? parsed.defaultTemplate ?? 'lecture'

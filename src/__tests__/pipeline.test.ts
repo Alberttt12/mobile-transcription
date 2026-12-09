@@ -15,7 +15,10 @@ import {
   resetDbConnectionForTests,
   saveSessionRecord,
 } from '../services/storage';
-import type { RecordingSessionRecord } from '../types/recording';
+import {
+  resolveBcp47LanguageCodes,
+  type RecordingSessionRecord,
+} from '../types/recording';
 import { buildMarkdownReport } from '../utils/exportShare';
 import {
   downsampleTo16kInt16,
@@ -337,5 +340,53 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
     const migrated = loadAppSettings();
     expect(migrated.apiKey).toBe('AIzaTestKey123');
     expect(migrated.defaultTemplate).toBe('lecture');
+    expect(migrated.inputLanguage).toBe('en-US');
+  });
+
+  it('resolves English and German BCP-47 languageCodes and passes them into GeminiLiveTranscriber setup', async () => {
+    expect(resolveBcp47LanguageCodes('en-US')).toEqual(['en-US']);
+    expect(resolveBcp47LanguageCodes('de-DE')).toEqual(['de-DE']);
+    expect(resolveBcp47LanguageCodes('en-de')).toEqual(['en-US', 'de-DE']);
+    expect(resolveBcp47LanguageCodes('auto')).toEqual([]);
+
+    let capturedConfig: Record<string, unknown> | undefined;
+    const mockClient = {
+      live: {
+        connect: async (params: {
+          config: Record<string, unknown>;
+          callbacks: LiveCallbacks;
+        }) => {
+          capturedConfig = params.config;
+          const session = {
+            setupComplete: { sessionId: 'de-sess' },
+            sendRealtimeInput: () => {},
+            close: () => {},
+          } as unknown as Session;
+          params.callbacks.onmessage({
+            setupComplete: { sessionId: 'de-sess' },
+          } as unknown as LiveServerMessage);
+          return session;
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      languageCodes: resolveBcp47LanguageCodes('de-DE'),
+      clientFactory: () => mockClient,
+      callbacks: {
+        onSetupReady: () => {},
+        onInterimTranscript: () => {},
+        onFinalSegment: () => {},
+        onError: () => {},
+      },
+    });
+
+    await transcriber.connect();
+    const audioConfig = capturedConfig?.['inputAudioTranscription'] as
+      | { languageCodes?: string[] }
+      | undefined;
+    expect(audioConfig?.languageCodes).toEqual(['de-DE']);
+    transcriber.close();
   });
 });
