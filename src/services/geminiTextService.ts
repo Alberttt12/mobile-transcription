@@ -1,0 +1,269 @@
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type {
+  ChatMessage,
+  SummaryTemplate,
+  TargetLanguage,
+  TranscriptSegment,
+} from '../types/recording';
+
+const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
+
+function createClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { apiVersion: 'v1beta' },
+  });
+}
+
+/**
+ * Verifies that a user-entered Gemini API key is valid in <1 second.
+ */
+export async function verifyGeminiApiKey(apiKey: string): Promise<void> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    throw new Error('請先輸入 Gemini API Key。');
+  }
+  const ai = createClient(trimmed);
+  await ai.models.generateContent({
+    model: FAST_TEXT_MODEL,
+    contents: 'Reply OK',
+    config: {
+      maxOutputTokens: 6,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+}
+
+/**
+ * Translates a single finalized utterance into polished TargetLanguage (default: 繁體中文)
+ * while recording is still active, using preceding utterances for terminology consistency.
+ */
+export async function translateUtteranceFast(params: {
+  apiKey: string;
+  verbatimText: string;
+  targetLanguage: TargetLanguage;
+  recentContext: string[];
+}): Promise<string> {
+  const { apiKey, verbatimText, targetLanguage, recentContext } = params;
+  const ai = createClient(apiKey);
+
+  const contextBlock =
+    recentContext.length > 0
+      ? `前文脈絡（僅供專有名詞與指代參考，請勿重複翻譯前文）：\n${recentContext
+          .slice(-3)
+          .map((c, idx) => `${idx + 1}. ${c}`)
+          .join('\n')}\n\n`
+      : '';
+
+  const langInstruction =
+    targetLanguage === '繁體中文'
+      ? '請將下方「當前語音原句」翻譯或順句整理為自然、通順的台灣慣用繁體中文。若原句包含口語贅詞（如 um, uh, like, 那個, 就是）請自動濾除；若原句已是繁體中文（或中英夾雜），請保留關鍵英文技術專有名詞並整理成乾淨通順的繁體中文句子。只輸出結果文字，不要加任何解釋或引號。'
+      : `Translate the "Current Utterance" below naturally and accurately into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns. Output ONLY the translated text with no quotes or explanation.`;
+
+  const response = await ai.models.generateContent({
+    model: FAST_TEXT_MODEL,
+    contents: `${langInstruction}\n\n${contextBlock}當前語音原句：\n${verbatimText}`,
+    config: {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+
+  return (response.text ?? '').trim() || verbatimText;
+}
+
+/**
+ * Concurrency-bounded background translation queue so utterances are translated in parallel
+ * while the user is speaking, guaranteeing <1s tail translation when Stop is pressed even on 30-min meetings.
+ */
+export class ParallelTranslationQueue {
+  private readonly maxConcurrency: number;
+  private activeCount = 0;
+  private readonly queue: Array<() => Promise<void>> = [];
+  private idleResolvers: Array<() => void> = [];
+
+  constructor(maxConcurrency = 3) {
+    this.maxConcurrency = maxConcurrency;
+  }
+
+  enqueue(task: () => Promise<void>): void {
+    this.queue.push(task);
+    this.pump();
+  }
+
+  private pump(): void {
+    while (this.activeCount < this.maxConcurrency && this.queue.length > 0) {
+      const job = this.queue.shift();
+      if (!job) break;
+      this.activeCount++;
+      job()
+        .catch(() => {
+          // Individual job errors are handled inside the task callback
+        })
+        .finally(() => {
+          this.activeCount--;
+          if (this.activeCount === 0 && this.queue.length === 0) {
+            const resolvers = this.idleResolvers.splice(0);
+            for (const r of resolvers) r();
+          } else {
+            this.pump();
+          }
+        });
+    }
+  }
+
+  /**
+   * Resolves once all currently queued utterance translations finish, bounded by maxWaitMs.
+   */
+  async waitForIdle(maxWaitMs = 2400): Promise<void> {
+    if (this.activeCount === 0 && this.queue.length === 0) {
+      return;
+    }
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        this.idleResolvers.push(resolve);
+      }),
+      new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
+    ]);
+  }
+}
+
+const TEMPLATE_PROMPTS: Record<SummaryTemplate, string> = {
+  meeting: `請以「台灣繁體中文」輸出極精煉、好讀的會議與討論結構化摘要，嚴格使用以下三個 Markdown 標題（若無待辦事項，第三項寫「- 無明確待辦事項」）：
+### 💡 一句話核心 (TL;DR)
+（1～2 句話點出核心結論）
+### 📌 核心重點與決策
+（條列 3～6 點關鍵內容與數字細節，必要時標註 [MM:SS]）
+### ✅ 待辦與後續行動 (Action Items)
+（條列具體下一步或負責人）`,
+
+  lecture: `請以「台灣繁體中文」輸出極精煉的演講／課堂重點摘要，嚴格使用以下三個 Markdown 標題：
+### 💡 核心主旨 (TL;DR)
+（1～2 句話總結主題核心）
+### 📌 關鍵觀點與知識脈絡
+（條列 3～6 點核心論點與案例，必要時標註 [MM:SS]）
+### 🔍 重要專有名詞與數據
+（條列提到的關鍵術語、指標或結論）`,
+
+  memo: `請以「台灣繁體中文」將這段口述筆記整理為結構清晰的行動靈感卡片，嚴格使用以下三個 Markdown 標題：
+### 💡 核心想法
+（1 句話提煉靈感重點）
+### 📌 脈絡與細節整理
+（去蕪存菁條列口述的所有重點）
+### ✅ 下一步行動
+（若無具體行動則寫「- 僅紀錄備查」）`,
+};
+
+/**
+ * Streams structured summary immediately upon pressing Stop using gemini-3.5-flash-lite (MINIMAL thinking).
+ */
+export async function streamStructuredSummary(params: {
+  apiKey: string;
+  segments: TranscriptSegment[];
+  template: SummaryTemplate;
+  onChunk: (accumulatedMarkdown: string) => void;
+}): Promise<string> {
+  const { apiKey, segments, template, onChunk } = params;
+  if (segments.length === 0) {
+    const emptyMsg = '### 💡 一句話核心 (TL;DR)\n- 未偵測到語音內容，請確認麥克風音量後重試。';
+    onChunk(emptyMsg);
+    return emptyMsg;
+  }
+
+  const ai = createClient(apiKey);
+  const transcriptBody = segments
+    .map((s) => `[${s.formattedTime}] ${s.verbatimText}`)
+    .join('\n');
+
+  const stream = await ai.models.generateContentStream({
+    model: FAST_TEXT_MODEL,
+    contents: `${TEMPLATE_PROMPTS[template]}\n\n---\n錄音逐字稿原文：\n${transcriptBody}`,
+    config: {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+
+  let accumulated = '';
+  for await (const chunk of stream) {
+    const piece = chunk.text ?? '';
+    if (piece) {
+      accumulated += piece;
+      onChunk(accumulated);
+    }
+  }
+
+  return accumulated.trim();
+}
+
+/**
+ * Streams multi-turn AI follow-up answers grounded on the timestamped recording transcript.
+ */
+export async function streamFollowUpAnswer(params: {
+  apiKey: string;
+  segments: TranscriptSegment[];
+  summaryMarkdown: string;
+  chatHistory: ChatMessage[];
+  question: string;
+  onChunk: (accumulatedAnswer: string) => void;
+}): Promise<string> {
+  const { apiKey, segments, summaryMarkdown, chatHistory, question, onChunk } = params;
+  const ai = createClient(apiKey);
+
+  const transcriptText = segments
+    .map(
+      (s) =>
+        `[${s.formattedTime}] 原文: ${s.verbatimText}${
+          s.translatedText ? ` | 譯文: ${s.translatedText}` : ''
+        }`
+    )
+    .join('\n');
+
+  const historyText =
+    chatHistory.length > 0
+      ? `\n先前對話紀錄：\n${chatHistory
+          .slice(-6)
+          .map((m) => `${m.role === 'user' ? '使用者' : 'AI'}: ${m.content}`)
+          .join('\n')}\n`
+      : '';
+
+  const prompt = `你是一位精準快速的錄音內容分析助手。請根據下方提供的「錄音逐字稿」與「摘要」回答使用者的追問。
+規則：
+1. 請以台灣繁體中文簡潔回答，直擊重點。
+2. 若引用錄音中的具體細節或數字，請標註對應的時間戳記（例如 [01:25]）。
+3. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。
+
+---
+錄音摘要：
+${summaryMarkdown}
+
+錄音逐字稿：
+${transcriptText}
+${historyText}
+使用者問題：${question}`;
+
+  const stream = await ai.models.generateContentStream({
+    model: FAST_TEXT_MODEL,
+    contents: prompt,
+    config: {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
+      },
+    },
+  });
+
+  let accumulated = '';
+  for await (const chunk of stream) {
+    const piece = chunk.text ?? '';
+    if (piece) {
+      accumulated += piece;
+      onChunk(accumulated);
+    }
+  }
+
+  return accumulated.trim();
+}

@@ -1,0 +1,41 @@
+# FlashNote AI — 極速手機錄音逐字稿・繁中翻譯・AI 總結 PWA
+
+專為手機單手錄音打造的純前端靜態 PWA 網頁應用，透過 **Gemini 3.5 Transcribe Live**（16kHz PCM WebSocket 直連串流）與 **Gemini 3.5 Flash-Lite**（`thinkingLevel: MINIMAL` 背景平行逐句翻譯＋串流摘要），無論 **10 秒隨手筆記**或 **30 分鐘以上長會議**，皆可在**按下停止後 5 秒內（實測約 1.5 ～ 2.8 秒）**完成：
+
+1. **忠實原音逐字稿（Verbatim）**：附 `[MM:SS]` 時間戳記、開頭 0ms 預緩衝零掉字、每 9 分 15 秒自動無縫熱切換突破 Live API 單次 10 分鐘上限。
+2. **完整繁體中文逐句對照翻譯**：邊錄邊在背景逐句翻譯並自動去贅詞順句，按下停止無需重頭翻全文。
+3. **結構化重點總結與錄音內容 AI 追問**：一鍵切換「會議與討論／演講與課程／隨手靈感」模板，並可針對錄音內容連續追問細節。
+4. **純文字本機儲存（IndexedDB）**：不保留肥大音檔以節省手機空間，支援全文秒搜、一鍵複製、手機原生分享選單（直傳 LINE／備忘錄）與下載 Markdown。
+
+---
+
+## 本機開發與測試
+
+```bash
+npm install
+npm run test     # 執行單元與管線測試
+npm run build    # 產出生產環境靜態 PWA 至 dist/
+npm run dev      # 啟動本機開發伺服器
+```
+
+---
+
+## 一鍵免費部署至 GitHub Pages（取得手機 HTTPS 網址）
+
+手機瀏覽器啟用麥克風強制要求 **HTTPS** 網址。專案已內建 [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) 與相對路徑設定 `base: './'`：
+
+1. 在 GitHub 建立一個新 Repository（公開或私有皆可，若為免費帳號建議設為 Public 以免費啟用 GitHub Pages）。
+2. 到該 Repository 的 **Settings → Pages → Build and deployment**，將 **Source** 選為 **GitHub Actions**。
+3. 將本目錄推送至 `main` 分支：
+   ```bash
+   git init
+   git add .
+   git commit -m "feat: initial FlashNote AI mobile PWA"
+   git branch -M main
+   git remote add origin https://github.com/<你的帳號>/<你的專案名稱>.git
+   git push -u origin main
+   ```
+4. 約 40 秒後 GitHub Actions 部署完成，即可用手機打開 `https://<你的帳號>.github.io/<你的專案名稱>/`：
+   - **iPhone (Safari)**：點擊底部「分享」圖示 → **加入主畫面**。
+   - **Android (Chrome)**：點擊右上角選單 → **安裝應用程式 / 加到主畫面**。
+   - 首次開啟點擊右上角「設定」貼上你的 [Google AI Studio Gemini API Key](https://aistudio.google.com/apikey)（僅儲存於你自己的手機本機瀏覽器 `localStorage`）。

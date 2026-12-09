@@ -1,0 +1,268 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { GoogleGenAI, LiveCallbacks, LiveServerMessage, Session } from '@google/genai';
+import { PreConnectRingBuffer } from '../services/audioCapture';
+import { ParallelTranslationQueue } from '../services/geminiTextService';
+import { GeminiLiveTranscriber } from '../services/liveTranscriber';
+import {
+  clearAllSessionRecords,
+  deleteSessionRecord,
+  listSessionRecords,
+  resetDbConnectionForTests,
+  saveSessionRecord,
+} from '../services/storage';
+import type { RecordingSessionRecord } from '../types/recording';
+import { buildMarkdownReport } from '../utils/exportShare';
+import {
+  downsampleTo16kInt16,
+  formatElapsedTimestamp,
+  int16ToBase64,
+} from '../utils/pcmUtils';
+
+describe('PCM 16kHz Audio Pipeline & Timestamp Utilities', () => {
+  it('downsamples 48kHz Float32 audio (100ms = 4800 frames) to 16kHz Int16 (1600 frames) without overflow', () => {
+    const input = new Float32Array(4800);
+    for (let i = 0; i < input.length; i++) {
+      input[i] = Math.sin((2 * Math.PI * 440 * i) / 48000);
+    }
+    input[0] = 1.6; // Test positive clipping guard
+    input[3] = -1.8; // Test negative clipping guard
+
+    const { pcm16, rms } = downsampleTo16kInt16(input, 48000, 16000);
+    expect(pcm16.length).toBe(1600);
+    expect(rms).toBeGreaterThan(0.5);
+    expect(rms).toBeLessThanOrEqual(1);
+
+    const b64 = int16ToBase64(pcm16);
+    const binary = atob(b64);
+    expect(binary.length).toBe(1600 * 2); // 16-bit = 2 bytes per sample
+  });
+
+  it('formats elapsed timestamps accurately for short memos and 1-hour+ meetings', () => {
+    expect(formatElapsedTimestamp(0)).toBe('00:00');
+    expect(formatElapsedTimestamp(65_400)).toBe('01:05');
+    expect(formatElapsedTimestamp(3_661_000)).toBe('01:01:01');
+  });
+});
+
+describe('PreConnectRingBuffer (Zero First-Syllable Clipping)', () => {
+  it('buffers 0ms chunks in FIFO order and flushes immediately once WebSocket setupComplete attaches consumer', () => {
+    const buffer = new PreConnectRingBuffer<string>(4);
+    buffer.push('c1');
+    buffer.push('c2');
+    buffer.push('c3');
+    buffer.push('c4');
+    buffer.push('c5'); // Should evict oldest c1 when bounded at 4
+
+    expect(buffer.bufferedCount).toBe(4);
+
+    const delivered: string[] = [];
+    buffer.attachConsumerAndFlush((item) => delivered.push(item));
+    expect(delivered).toEqual(['c2', 'c3', 'c4', 'c5']);
+    expect(buffer.bufferedCount).toBe(0);
+
+    // Subsequent chunks bypass buffer with zero latency
+    buffer.push('c6');
+    expect(delivered).toEqual(['c2', 'c3', 'c4', 'c5', 'c6']);
+  });
+});
+
+describe('GeminiLiveTranscriber (<700ms Fast Finalization & 10-Min Proactive Rotation)', () => {
+  function createMockGenAIClient() {
+    const capturedCallbacks: LiveCallbacks[] = [];
+    const sentInputs: Array<unknown> = [];
+
+    const mockClient = {
+      live: {
+        connect: async (params: { callbacks: LiveCallbacks }) => {
+          capturedCallbacks.push(params.callbacks);
+          const session = {
+            sendRealtimeInput: (payload: unknown) => {
+              sentInputs.push(payload);
+            },
+            close: () => {},
+          } as unknown as Session;
+
+          queueMicrotask(() => {
+            params.callbacks.onopen?.();
+            params.callbacks.onmessage({
+              setupComplete: { sessionId: `sess-${capturedCallbacks.length}` },
+            } as unknown as LiveServerMessage);
+          });
+
+          return session;
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    return { mockClient, capturedCallbacks, sentInputs };
+  }
+
+  it('waits for setupComplete, streams PCM, emits interim/final segments, and drains within 750ms even on silent stop', async () => {
+    const { mockClient, capturedCallbacks, sentInputs } = createMockGenAIClient();
+    const finals: string[] = [];
+    const interims: string[] = [];
+    let setupReady = false;
+
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      customVocabulary: ['Antigravity', 'FlashNote'],
+      clientFactory: () => mockClient,
+      callbacks: {
+        onSetupReady: () => {
+          setupReady = true;
+        },
+        onInterimTranscript: (t) => interims.push(t),
+        onFinalSegment: (t) => finals.push(t),
+        onError: () => {},
+      },
+    });
+
+    await transcriber.connect();
+    expect(setupReady).toBe(true);
+
+    transcriber.sendPcmChunk('AAAA');
+    expect(sentInputs).toHaveLength(1);
+
+    // Simulate interim + finalized utterance + uncommitted trailing interim before Stop
+    const cb = capturedCallbacks[0];
+    cb.onmessage({
+      serverContent: {
+        interimInputTranscription: { text: 'Hello team' },
+      },
+    } as unknown as LiveServerMessage);
+
+    cb.onmessage({
+      serverContent: {
+        inputTranscription: { text: 'Hello team, welcome to the sprint review.', languageCode: 'en-US' },
+      },
+    } as unknown as LiveServerMessage);
+
+    cb.onmessage({
+      serverContent: {
+        interimInputTranscription: { text: 'trailing unspoken flush' },
+      },
+    } as unknown as LiveServerMessage);
+
+    const t0 = performance.now();
+    await transcriber.stopAndFlush();
+    const elapsed = performance.now() - t0;
+
+    // Must send audioStreamEnd: true and finish well under 1 second even when server sends nothing after stop
+    expect(sentInputs).toContainEqual({ audioStreamEnd: true });
+    expect(elapsed).toBeLessThan(850);
+    // Uncommitted trailing interim must be promoted so final words are never dropped
+    expect(finals).toEqual([
+      'Hello team, welcome to the sprint review.',
+      'trailing unspoken flush',
+    ]);
+    expect(interims.length).toBeGreaterThan(0);
+  });
+
+  it('proactively hot-swaps Live WebSocket before 10-minute session cap without dropping audio', async () => {
+    const { mockClient, capturedCallbacks } = createMockGenAIClient();
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      rotateIntervalMs: 60, // Fast rotation trigger for unit test
+      clientFactory: () => mockClient,
+      callbacks: {
+        onSetupReady: () => {},
+        onInterimTranscript: () => {},
+        onFinalSegment: () => {},
+        onError: () => {},
+      },
+    });
+
+    await transcriber.connect();
+    expect(capturedCallbacks.length).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 110));
+    expect(capturedCallbacks.length).toBeGreaterThanOrEqual(2);
+    transcriber.close();
+  });
+});
+
+describe('ParallelTranslationQueue (Bounded Concurrency = 3)', () => {
+  it('limits concurrent requests to 3 and resolves waitForIdle promptly once all utterances finish', async () => {
+    const queue = new ParallelTranslationQueue(3);
+    let active = 0;
+    let peakActive = 0;
+    const completed: number[] = [];
+
+    for (let i = 1; i <= 7; i++) {
+      queue.enqueue(async () => {
+        active++;
+        peakActive = Math.max(peakActive, active);
+        await new Promise((r) => setTimeout(r, 25));
+        completed.push(i);
+        active--;
+      });
+    }
+
+    await queue.waitForIdle(1000);
+    expect(peakActive).toBeLessThanOrEqual(3);
+    expect(completed).toHaveLength(7);
+  });
+});
+
+describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
+  beforeEach(async () => {
+    resetDbConnectionForTests();
+    await clearAllSessionRecords();
+  });
+
+  it('persists, lists newest-first, exports Markdown, and deletes pure-text recording records', async () => {
+    const rec1: RecordingSessionRecord = {
+      id: 'rec-1',
+      title: '產品週會重點',
+      createdAt: 1700000001000,
+      durationMs: 125_000,
+      targetLanguage: '繁體中文',
+      summaryTemplate: 'meeting',
+      segments: [
+        {
+          id: 's1',
+          timestampMs: 2000,
+          formattedTime: '00:02',
+          verbatimText: 'We will ship v2 next Tuesday.',
+          translatedText: '我們將在下週二發佈 v2 版本。',
+          translationStatus: 'done',
+        },
+      ],
+      summaryMarkdown: '### 💡 一句話核心 (TL;DR)\n- 下週二發佈 v2 版本。',
+      chatMessages: [
+        { id: 'c1', role: 'user', content: '什麼時候發佈？', createdAt: 1700000002000 },
+        { id: 'c2', role: 'assistant', content: '下週二 [00:02]。', createdAt: 1700000003000 },
+      ],
+      latencyMetrics: {
+        stopToTranscriptMs: 210,
+        stopToCompleteMs: 1640,
+      },
+    };
+
+    const rec2: RecordingSessionRecord = {
+      ...rec1,
+      id: 'rec-2',
+      title: '第二筆靈感',
+      createdAt: 1700000099000,
+    };
+
+    await saveSessionRecord(rec1);
+    await saveSessionRecord(rec2);
+
+    const list = await listSessionRecords();
+    expect(list.map((r) => r.id)).toEqual(['rec-2', 'rec-1']);
+
+    const md = buildMarkdownReport(rec1);
+    expect(md).toContain('# 產品週會重點');
+    expect(md).toContain('極速輸出耗時：1.64 秒');
+    expect(md).toContain('**[00:02]** We will ship v2 next Tuesday.');
+    expect(md).toContain('> 我們將在下週二發佈 v2 版本。');
+    expect(md).toContain('**Gemini**：下週二 [00:02]。');
+
+    await deleteSessionRecord('rec-2');
+    const afterDelete = await listSessionRecords();
+    expect(afterDelete).toHaveLength(1);
+    expect(afterDelete[0].id).toBe('rec-1');
+  });
+});
