@@ -84,7 +84,7 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
         ) : (
           <p style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
             {isSummarizing
-              ? '正在以 Gemini 3.5 Flash-Lite 極速串流產出總結⋯'
+              ? '正在以 Gemini 4 Hydrogen 極速串流產出總結⋯'
               : '錄音結束後將自動在 5 秒內產出結構化總結。'}
           </p>
         )}

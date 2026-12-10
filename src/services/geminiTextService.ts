@@ -7,7 +7,10 @@ import type {
   TranscriptSegment,
 } from '../types/recording';
 
-const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
+export const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
+export const SUMMARY_AND_QA_MODEL = 'gemini-4-hydrogen';
+
+export type GenAIClientFactory = (apiKey: string) => GoogleGenAI;
 
 function createClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
@@ -102,9 +105,17 @@ export async function translateUtteranceFast(params: {
   inputLanguage?: InputLanguageMode;
   targetLanguage: TargetLanguage;
   recentContext: string[];
+  clientFactory?: GenAIClientFactory;
 }): Promise<string> {
-  const { apiKey, verbatimText, inputLanguage, targetLanguage, recentContext } = params;
-  const ai = createClient(apiKey);
+  const {
+    apiKey,
+    verbatimText,
+    inputLanguage,
+    targetLanguage,
+    recentContext,
+    clientFactory = createClient,
+  } = params;
+  const ai = clientFactory(apiKey);
 
   const sourceHint = describeSourceLanguageHint(inputLanguage);
   const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
@@ -218,32 +229,33 @@ const TEMPLATE_PROMPTS: Record<SummaryTemplate, string> = {
 };
 
 /**
- * Streams structured summary immediately upon pressing Stop using gemini-3.5-flash-lite (MINIMAL thinking).
+ * Streams structured summary immediately upon pressing Stop using gemini-4-hydrogen (LOW thinking).
  */
 export async function streamStructuredSummary(params: {
   apiKey: string;
   segments: TranscriptSegment[];
   template: SummaryTemplate;
   onChunk: (accumulatedMarkdown: string) => void;
+  clientFactory?: GenAIClientFactory;
 }): Promise<string> {
-  const { apiKey, segments, template, onChunk } = params;
+  const { apiKey, segments, template, onChunk, clientFactory = createClient } = params;
   if (segments.length === 0) {
     const emptyMsg = '### 💡 主要重點\n- 未偵測到語音內容，請確認麥克風音量後重試。';
     onChunk(emptyMsg);
     return emptyMsg;
   }
 
-  const ai = createClient(apiKey);
+  const ai = clientFactory(apiKey);
   const transcriptBody = segments
     .map((s) => `[${s.formattedTime}] ${s.verbatimText}`)
     .join('\n');
 
   const stream = await ai.models.generateContentStream({
-    model: FAST_TEXT_MODEL,
+    model: SUMMARY_AND_QA_MODEL,
     contents: `${TEMPLATE_PROMPTS[template]}\n\n---\n錄音逐字稿原文：\n${transcriptBody}`,
     config: {
       thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
+        thinkingLevel: ThinkingLevel.LOW,
       },
     },
   });
@@ -261,7 +273,8 @@ export async function streamStructuredSummary(params: {
 }
 
 /**
- * Streams multi-turn AI follow-up answers grounded on the timestamped recording transcript.
+ * Streams multi-turn AI follow-up answers grounded on the timestamped recording transcript
+ * using gemini-4-hydrogen (LOW thinking).
  */
 export async function streamFollowUpAnswer(params: {
   apiKey: string;
@@ -270,9 +283,18 @@ export async function streamFollowUpAnswer(params: {
   chatHistory: ChatMessage[];
   question: string;
   onChunk: (accumulatedAnswer: string) => void;
+  clientFactory?: GenAIClientFactory;
 }): Promise<string> {
-  const { apiKey, segments, summaryMarkdown, chatHistory, question, onChunk } = params;
-  const ai = createClient(apiKey);
+  const {
+    apiKey,
+    segments,
+    summaryMarkdown,
+    chatHistory,
+    question,
+    onChunk,
+    clientFactory = createClient,
+  } = params;
+  const ai = clientFactory(apiKey);
 
   const transcriptText = segments
     .map(
@@ -307,7 +329,7 @@ ${historyText}
 使用者問題：${question}`;
 
   const stream = await ai.models.generateContentStream({
-    model: FAST_TEXT_MODEL,
+    model: SUMMARY_AND_QA_MODEL,
     contents: prompt,
     config: {
       thinkingConfig: {

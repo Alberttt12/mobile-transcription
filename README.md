@@ -1,6 +1,6 @@
 # FlashNote AI — 極速手機錄音逐字稿・繁中翻譯・AI 總結 PWA
 
-專為手機單手錄音打造的純前端靜態 PWA 網頁應用，透過 **Gemini 3.5 Transcribe Live**（16kHz PCM WebSocket 直連串流）與 **Gemini 3.5 Flash-Lite**（`thinkingLevel: MINIMAL` 背景平行逐句翻譯＋串流摘要），無論 **10 秒隨手筆記**或 **30 分鐘以上長會議**，皆可在**按下停止後 5 秒內（實測約 1.5 ～ 2.8 秒）**完成：
+專為手機單手錄音打造的純前端靜態 PWA 網頁應用，透過 **Gemini 3.5 Transcribe Live**（16kHz PCM WebSocket 直連串流）、**Gemini 3.5 Flash-Lite**（`thinkingLevel: MINIMAL` 背景平行逐句翻譯）與 **Gemini 4 Hydrogen**（`thinkingLevel: LOW` 串流重點摘要與 AI 追問），無論 **10 秒隨手筆記**或 **30 分鐘以上長會議**，皆可在**按下停止後 5 秒內**完成：
 
 1. **忠實原音逐字稿（Verbatim）**：附 `[MM:SS]` 時間戳記、開頭 0ms 預緩衝零掉字、每 9 分 15 秒自動無縫熱切換突破 Live API 單次 10 分鐘上限。
 2. **完整繁體中文逐句對照翻譯**：邊錄邊在背景逐句翻譯並自動去贅詞順句，按下停止無需重頭翻全文。

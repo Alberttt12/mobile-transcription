@@ -1,11 +1,24 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { GoogleGenAI, LiveCallbacks, LiveServerMessage, Session } from '@google/genai';
+import {
+  ThinkingLevel,
+  type GoogleGenAI,
+  type LiveCallbacks,
+  type LiveServerMessage,
+  type Session,
+} from '@google/genai';
 import {
   encodePcmChunksToWavBase64,
   PreConnectRingBuffer,
 } from '../services/audioCapture';
-import { ParallelTranslationQueue } from '../services/geminiTextService';
+import {
+  FAST_TEXT_MODEL,
+  ParallelTranslationQueue,
+  streamFollowUpAnswer,
+  streamStructuredSummary,
+  SUMMARY_AND_QA_MODEL,
+  translateUtteranceFast,
+} from '../services/geminiTextService';
 import { GeminiLiveTranscriber } from '../services/liveTranscriber';
 import {
   clearAllSessionRecords,
@@ -388,5 +401,99 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
       | undefined;
     expect(audioConfig?.languageCodes).toEqual(['de-DE']);
     transcriber.close();
+  });
+});
+
+describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summary & Q&A)', () => {
+  it('keeps per-utterance translation on gemini-3.5-flash-lite (MINIMAL) and upgrades summary + Q&A to gemini-4-hydrogen (LOW)', async () => {
+    expect(FAST_TEXT_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(SUMMARY_AND_QA_MODEL).toBe('gemini-4-hydrogen');
+
+    const generateCalls: Array<{ model: string; config?: Record<string, unknown> }> = [];
+    const streamCalls: Array<{ model: string; config?: Record<string, unknown> }> = [];
+
+    const mockClient = {
+      models: {
+        generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+          generateCalls.push(req);
+          return { text: '翻譯後的繁體中文句子。' };
+        },
+        generateContentStream: async (req: {
+          model: string;
+          config?: Record<string, unknown>;
+        }) => {
+          streamCalls.push(req);
+          async function* generator() {
+            yield { text: '### 💡 主要重點\n' };
+            yield { text: '- Gemini 4 Hydrogen 摘要測試完成。' };
+          }
+          return generator();
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const translated = await translateUtteranceFast({
+      apiKey: 'test-key',
+      verbatimText: 'Hello world',
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      clientFactory: () => mockClient,
+    });
+    expect(translated).toBe('翻譯後的繁體中文句子。');
+    expect(generateCalls).toHaveLength(1);
+    expect(generateCalls[0].model).toBe('gemini-3.5-flash-lite');
+    expect(generateCalls[0].config).toEqual({
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    });
+
+    const summaryChunks: string[] = [];
+    const summary = await streamStructuredSummary({
+      apiKey: 'test-key',
+      segments: [
+        {
+          id: 'seg-1',
+          timestampMs: 1000,
+          formattedTime: '00:01',
+          verbatimText: 'Hello world',
+          translatedText: '你好世界',
+          translationStatus: 'done',
+        },
+      ],
+      template: 'lecture',
+      onChunk: (partial) => summaryChunks.push(partial),
+      clientFactory: () => mockClient,
+    });
+    expect(summary).toContain('Gemini 4 Hydrogen 摘要測試完成');
+    expect(summaryChunks).toHaveLength(2);
+    expect(streamCalls[0].model).toBe('gemini-4-hydrogen');
+    expect(streamCalls[0].config).toEqual({
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    });
+
+    const qaChunks: string[] = [];
+    const answer = await streamFollowUpAnswer({
+      apiKey: 'test-key',
+      segments: [
+        {
+          id: 'seg-1',
+          timestampMs: 1000,
+          formattedTime: '00:01',
+          verbatimText: 'Hello world',
+          translatedText: '你好世界',
+          translationStatus: 'done',
+        },
+      ],
+      summaryMarkdown: summary,
+      chatHistory: [],
+      question: '這段講了什麼？',
+      onChunk: (partial) => qaChunks.push(partial),
+      clientFactory: () => mockClient,
+    });
+    expect(answer).toContain('Gemini 4 Hydrogen 摘要測試完成');
+    expect(qaChunks).toHaveLength(2);
+    expect(streamCalls[1].model).toBe('gemini-4-hydrogen');
+    expect(streamCalls[1].config).toEqual({
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    });
   });
 });

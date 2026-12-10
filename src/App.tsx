@@ -892,7 +892,7 @@ export const App: React.FC = () => {
             </div>
             <h2 className="empty-headline">邊錄邊轉・停止 5 秒內極速總結</h2>
             <p className="empty-desc">
-              直連 Gemini 3.5 Transcribe Live 與 Flash-Lite，無論 10 秒隨手筆記或 30 分鐘長會議，說話同時產出原音逐字稿與繁體中文翻譯，按下停止瞬間串流重點摘要。
+              直連 Gemini 3.5 Transcribe Live 與 Flash-Lite，說話同時產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。
             </p>
             <div className="spec-row">
               <span className="spec-tag">16kHz PCM 直連串流</span>
