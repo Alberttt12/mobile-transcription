@@ -13,6 +13,8 @@ export type TargetLanguage = '繁體中文' | 'English' | '日本語' | '한국�
 
 export type InputLanguageMode = 'en-US' | 'de-DE' | 'en-de' | 'auto';
 
+export type TranscriptionMode = 'live' | 'eco';
+
 export interface TranscriptSegment {
   id: string;
   timestampMs: number;
@@ -33,6 +35,7 @@ export interface ChatMessage {
 export interface LatencyMetrics {
   stopToTranscriptMs?: number;
   stopToCompleteMs?: number;
+  vadSavedPercent?: number;
 }
 
 export interface RecordingSessionRecord {
@@ -41,6 +44,7 @@ export interface RecordingSessionRecord {
   createdAt: number;
   durationMs: number;
   inputLanguage?: InputLanguageMode;
+  transcriptionMode?: TranscriptionMode;
   targetLanguage: TargetLanguage;
   summaryTemplate: SummaryTemplate;
   segments: TranscriptSegment[];
@@ -55,6 +59,8 @@ export interface AppSettings {
   targetLanguage: TargetLanguage;
   defaultTemplate: SummaryTemplate;
   customVocabulary: string; // comma-separated domain terms
+  transcriptionMode: TranscriptionMode;
+  vadEnabled: boolean;
 }
 
 export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {
@@ -83,4 +89,8 @@ export function getInputLanguageLabel(mode: InputLanguageMode): string {
     default:
       return '自動偵測';
   }
+}
+
+export function getTranscriptionModeLabel(mode: TranscriptionMode): string {
+  return mode === 'eco' ? '超省額度' : '極速逐字';
 }

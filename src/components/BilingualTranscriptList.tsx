@@ -3,6 +3,7 @@ import { Copy, RefreshCw } from 'lucide-react';
 import type {
   RecorderPhase,
   TargetLanguage,
+  TranscriptionMode,
   TranscriptSegment,
   TranscriptViewMode,
 } from '../types/recording';
@@ -12,6 +13,10 @@ interface BilingualTranscriptListProps {
   interimText: string;
   phase: RecorderPhase;
   targetLanguage: TargetLanguage;
+  transcriptionMode: TranscriptionMode;
+  vadEnabled: boolean;
+  isVadSpeaking: boolean;
+  pendingEcoUtterances: number;
   viewMode: TranscriptViewMode;
   onChangeViewMode: (mode: TranscriptViewMode) => void;
   onRetryTranslation: (segmentId: string) => void;
@@ -23,6 +28,10 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
   interimText,
   phase,
   targetLanguage,
+  transcriptionMode,
+  vadEnabled,
+  isVadSpeaking,
+  pendingEcoUtterances,
   viewMode,
   onChangeViewMode,
   onRetryTranslation,
@@ -35,10 +44,69 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
     if (isLive && bottomRef.current) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [segments.length, interimText, isLive]);
+  }, [segments.length, interimText, isLive, pendingEcoUtterances]);
+
+  const renderLiveStatusCard = () => {
+    if (transcriptionMode === 'eco') {
+      if (isVadSpeaking) {
+        return (
+          <span style={{ color: 'var(--ink-primary)', fontSize: '0.88rem' }}>
+            偵測到人聲收音中，停頓即整句輸出原文與{targetLanguage}⋯
+            <span className="live-cursor is-eco" />
+          </span>
+        );
+      }
+      if (pendingEcoUtterances > 0) {
+        return (
+          <span style={{ color: 'var(--signal-fast)', fontSize: '0.86rem' }}>
+            ⚡ Flash-Lite 正在單次合併轉錄與翻譯語句（{pendingEcoUtterances} 段處理中）⋯
+          </span>
+        );
+      }
+      return (
+        <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
+          🌱 超省額度待命中（靜音期間 0 Token 消耗，開口即自動收音斷句）⋯
+        </span>
+      );
+    }
+
+    if (interimText) {
+      return (
+        <>
+          <span>{interimText}</span>
+          <span className="live-cursor" />
+        </>
+      );
+    }
+
+    if (phase === 'CONNECTING') {
+      return (
+        <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
+          音訊預緩衝已啟動，可直接開始說話⋯
+        </span>
+      );
+    }
+
+    if (vadEnabled && !isVadSpeaking) {
+      return (
+        <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
+          🛡️ VAD 靜音省流待命中（已暫停靜音封包，開口即 400ms 預緩衝無縫續傳）⋯
+        </span>
+      );
+    }
+
+    return (
+      <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
+        正在聆聽語音，邊講邊轉逐字稿與翻譯⋯
+      </span>
+    );
+  };
 
   return (
-    <section aria-label="即時雙語逐字稿" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+    <section
+      aria-label="即時雙語逐字稿"
+      style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
+    >
       <div className="list-toolbar">
         <div className="filter-group" role="tablist" aria-label="逐字稿顯示模式">
           <button
@@ -129,20 +197,7 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
 
         {isLive && (
           <div className="interim-card" aria-live="polite">
-            <div style={{ flex: 1 }}>
-              {interimText ? (
-                <>
-                  <span>{interimText}</span>
-                  <span className="live-cursor" />
-                </>
-              ) : (
-                <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
-                  {phase === 'CONNECTING'
-                    ? '音訊預緩衝已啟動，可直接開始說話⋯'
-                    : '正在聆聽語音，邊講邊轉逐字稿與翻譯⋯'}
-                </span>
-              )}
-            </div>
+            <div style={{ flex: 1 }}>{renderLiveStatusCard()}</div>
           </div>
         )}
 

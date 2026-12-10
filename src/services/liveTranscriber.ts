@@ -331,6 +331,27 @@ export class GeminiLiveTranscriber {
   }
 
   /**
+   * Called by client-side VAD when an utterance pause (800ms silence) is detected.
+   * Flushes server-side transcription immediately while keeping the Live WebSocket open
+   * with zero audio token spend during the subsequent silent interval.
+   */
+  notifySilencePause(): void {
+    if (
+      this.isStopping ||
+      this.isRotating ||
+      !this.activeSession ||
+      !this.isActiveSetupComplete
+    ) {
+      return;
+    }
+    try {
+      this.activeSession.sendRealtimeInput({ audioStreamEnd: true });
+    } catch {
+      // Ignore transient socket error; onclose auto-recovery handles dropped sockets
+    }
+  }
+
+  /**
    * Triggered when the user taps Stop:
    * 1. Sends audioStreamEnd: true to bypass the 800ms VAD silence wait.
    * 2. Settles 180ms after the final inputTranscription arrives (or max finalFlushMaxWaitMs on silent tail).

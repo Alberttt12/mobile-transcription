@@ -1097,3 +1097,202 @@ button:disabled {
     opacity: 1;
   }
 }
+
+/* Dual-Mode Switcher & Client-Side VAD Controls */
+.telemetry-chip.is-eco {
+  background-color: var(--signal-fast-soft);
+  color: var(--signal-fast);
+}
+
+.live-cursor.is-eco {
+  background-color: var(--signal-fast);
+}
+
+.dock-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.mode-pill-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background-color: var(--bg-base);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  padding: 2px;
+}
+
+.mode-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.62rem;
+  border-radius: 9px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.mode-pill-btn.is-active.is-live-mode {
+  background-color: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.mode-pill-btn.is-active.is-eco-mode {
+  background-color: var(--signal-fast-soft);
+  color: var(--signal-fast);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(46, 204, 145, 0.18);
+}
+
+.vad-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.26rem 0.58rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.73rem;
+  font-weight: 500;
+  background-color: var(--bg-base);
+  border: 1px solid var(--hairline);
+  color: var(--ink-muted);
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.vad-toggle-chip.is-on {
+  background-color: var(--signal-fast-soft);
+  border-color: hsla(158, 74%, 46%, 0.35);
+  color: var(--signal-fast);
+}
+
+.vad-toggle-chip.is-locked {
+  cursor: default;
+}
+
+.wake-badge.is-vad-speaking {
+  color: var(--ink-primary);
+  border-color: var(--hairline);
+}
+
+.wake-badge.is-vad-saving {
+  background-color: var(--signal-fast-soft);
+  border-color: hsla(158, 74%, 46%, 0.28);
+  color: var(--signal-fast);
+}
+
+.wave-bar.is-hot.is-eco {
+  background-color: var(--signal-fast);
+}
+
+.primary-rec-btn.is-eco-start {
+  background-color: hsl(158, 66%, 36%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 6px 18px rgba(31, 178, 122, 0.26);
+}
+
+.primary-rec-btn.is-eco-start:hover:not(:disabled) {
+  background-color: hsl(158, 66%, 40%);
+}
+
+/* Settings Modal Dual-Mode Cards & VAD Checkbox */
+.settings-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+}
+
+@media (min-width: 480px) {
+  .settings-mode-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.settings-mode-card {
+  text-align: left;
+  background-color: var(--bg-base);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  padding: 0.72rem 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.settings-mode-card:hover {
+  background-color: var(--bg-elevated);
+}
+
+.settings-mode-card.is-selected.is-live {
+  border-color: var(--ink-secondary);
+  background-color: var(--bg-elevated);
+}
+
+.settings-mode-card.is-selected.is-eco {
+  border-color: var(--signal-fast);
+  background-color: var(--signal-fast-soft);
+}
+
+.settings-mode-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.settings-mode-card.is-selected.is-eco .settings-mode-title {
+  color: var(--signal-fast);
+}
+
+.settings-mode-desc {
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.vad-setting-row {
+  margin-top: 0.2rem;
+  background-color: var(--bg-base);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  cursor: pointer;
+}
+
+.vad-setting-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  flex: 1;
+}
+
+.vad-setting-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.vad-checkbox {
+  width: 18px;
+  height: 18px;
+  accent-color: hsl(158, 74%, 46%);
+  flex-shrink: 0;
+  cursor: pointer;
+}

@@ -1,9 +1,19 @@
 import React from 'react';
-import { Download, Mic, Plus, Share2, ShieldCheck, Square } from 'lucide-react';
+import {
+  Download,
+  Leaf,
+  Mic,
+  Plus,
+  Share2,
+  ShieldCheck,
+  Square,
+  Zap,
+} from 'lucide-react';
 import {
   getInputLanguageLabel,
   type InputLanguageMode,
   type RecorderPhase,
+  type TranscriptionMode,
 } from '../types/recording';
 import { formatElapsedTimestamp } from '../utils/pcmUtils';
 
@@ -14,7 +24,13 @@ interface RecorderDockProps {
   isWakeLockActive: boolean;
   hasContent: boolean;
   inputLanguage: InputLanguageMode;
+  transcriptionMode: TranscriptionMode;
+  vadEnabled: boolean;
+  isVadSpeaking: boolean;
+  vadSavedPercent: number;
   onChangeInputLanguage: (mode: InputLanguageMode) => void;
+  onChangeTranscriptionMode: (mode: TranscriptionMode) => void;
+  onToggleVadEnabled: () => void;
   onStartRecording: () => void;
   onStopRecording: () => void;
   onNewSession: () => void;
@@ -41,7 +57,13 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
   isWakeLockActive,
   hasContent,
   inputLanguage,
+  transcriptionMode,
+  vadEnabled,
+  isVadSpeaking,
+  vadSavedPercent,
   onChangeInputLanguage,
+  onChangeTranscriptionMode,
+  onToggleVadEnabled,
   onStartRecording,
   onStopRecording,
   onNewSession,
@@ -50,9 +72,74 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
 }) => {
   const isActive = phase === 'CONNECTING' || phase === 'RECORDING';
   const isFinalizing = phase === 'FINALIZING';
+  const isVadFilteringActive = transcriptionMode === 'eco' || vadEnabled;
 
   return (
     <footer className="recorder-dock">
+      {!isActive && (
+        <div className="dock-mode-row">
+          <div
+            className="mode-pill-switcher"
+            role="radiogroup"
+            aria-label="選擇轉錄與省流模式"
+          >
+            <button
+              id="btn-mode-live"
+              type="button"
+              role="radio"
+              aria-checked={transcriptionMode === 'live'}
+              disabled={isFinalizing}
+              className={`mode-pill-btn ${
+                transcriptionMode === 'live' ? 'is-active is-live-mode' : ''
+              }`}
+              onClick={() => onChangeTranscriptionMode('live')}
+              title="Gemini 3.5 Transcribe Live 邊講邊逐字跳動"
+            >
+              <Zap size={12} />
+              <span>極速逐字</span>
+            </button>
+
+            <button
+              id="btn-mode-eco"
+              type="button"
+              role="radio"
+              aria-checked={transcriptionMode === 'eco'}
+              disabled={isFinalizing}
+              className={`mode-pill-btn ${
+                transcriptionMode === 'eco' ? 'is-active is-eco-mode' : ''
+              }`}
+              onClick={() => onChangeTranscriptionMode('eco')}
+              title="本地 VAD 停頓斷句 + Flash-Lite 合併轉譯，省下約 80% 額度"
+            >
+              <Leaf size={12} />
+              <span>超省額度</span>
+            </button>
+          </div>
+
+          {transcriptionMode === 'live' ? (
+            <button
+              id="btn-toggle-vad"
+              type="button"
+              disabled={isFinalizing}
+              className={`vad-toggle-chip ${vadEnabled ? 'is-on' : ''}`}
+              onClick={onToggleVadEnabled}
+              title="開啟後於安靜時自動暫停傳送音訊封包，節省 25%~45% 音訊 Token"
+            >
+              <ShieldCheck size={12} />
+              <span>VAD 省流：{vadEnabled ? '開' : '關'}</span>
+            </button>
+          ) : (
+            <span
+              className="vad-toggle-chip is-on is-locked"
+              title="超省額度模式自動啟用本地 VAD 斷句，省下約 80% API 費用"
+            >
+              <ShieldCheck size={12} />
+              <span>VAD 斷句・省 ~80%</span>
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="dock-status-row">
         <div className="timer-group">
           <span className="timer-readout" id="recorder-timer-readout">
@@ -60,12 +147,26 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
           </span>
           {isActive && (
             <span className="wake-badge">
-              收音：{getInputLanguageLabel(inputLanguage)}
+              {getInputLanguageLabel(inputLanguage)}
+            </span>
+          )}
+          {isActive && isVadFilteringActive && (
+            <span
+              className={`wake-badge ${
+                isVadSpeaking ? 'is-vad-speaking' : 'is-vad-saving'
+              }`}
+              title="本地 VAD 靜音省流狀態"
+            >
+              {transcriptionMode === 'eco' ? <Leaf size={11} /> : <ShieldCheck size={11} />}
+              {isVadSpeaking
+                ? '人聲收音'
+                : vadSavedPercent > 0
+                ? `省流 ${vadSavedPercent}%`
+                : '靜音省流'}
             </span>
           )}
           {isActive && isWakeLockActive && (
             <span className="wake-badge" title="螢幕防休眠保護已啟用">
-              <ShieldCheck size={12} />
               常亮
             </span>
           )}
@@ -76,11 +177,15 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
             {BAR_WEIGHTS.map((w, idx) => {
               const level = Math.max(0.16, Math.min(1, audioRms * w * 1.35));
               const heightPx = Math.round(4 + level * 18);
-              const isHot = level > 0.36;
+              const isHot =
+                level > 0.36 && (!isVadFilteringActive || isVadSpeaking);
+              const isEcoHot = isHot && transcriptionMode === 'eco';
               return (
                 <span
                   key={idx}
-                  className={`wave-bar ${isHot ? 'is-hot' : ''}`}
+                  className={`wave-bar ${isHot ? 'is-hot' : ''} ${
+                    isEcoHot ? 'is-eco' : ''
+                  }`}
                   style={{ height: `${heightPx}px` }}
                 />
               );
@@ -140,17 +245,19 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
           <button
             id="btn-start-recording"
             type="button"
-            className="primary-rec-btn"
+            className={`primary-rec-btn ${
+              transcriptionMode === 'eco' ? 'is-eco-start' : ''
+            }`}
             disabled={isFinalizing}
             onClick={onStartRecording}
           >
-            <Mic size={19} />
+            {transcriptionMode === 'eco' ? <Leaf size={18} /> : <Mic size={19} />}
             <span>
               {isFinalizing
                 ? '5 秒內極速收尾中⋯'
                 : hasContent
-                ? '重新開始錄音'
-                : '點擊開始錄音'}
+                ? `重新錄音（${transcriptionMode === 'eco' ? '超省額度' : '極速逐字'}）`
+                : `開始錄音（${transcriptionMode === 'eco' ? '超省額度' : '極速逐字'}）`}
             </span>
           </button>
         )}

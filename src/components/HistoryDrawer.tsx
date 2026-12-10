@@ -123,6 +123,15 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                       <span>{dateStr}</span>
                       <span>長度 {formatElapsedTimestamp(rec.durationMs)}</span>
                       <span>{rec.segments.length} 段</span>
+                      {rec.transcriptionMode === 'eco' && (
+                        <span style={{ color: 'var(--signal-fast)' }}>🌱 省額度</span>
+                      )}
+                      {rec.latencyMetrics?.vadSavedPercent !== undefined &&
+                        rec.latencyMetrics.vadSavedPercent > 0 && (
+                          <span style={{ color: 'var(--signal-fast)' }}>
+                            省流 {rec.latencyMetrics.vadSavedPercent}%
+                          </span>
+                        )}
                       {rec.latencyMetrics?.stopToCompleteMs !== undefined && (
                         <span style={{ color: 'var(--signal-fast)' }}>
                           ⚡ {(rec.latencyMetrics.stopToCompleteMs / 1000).toFixed(1)}s

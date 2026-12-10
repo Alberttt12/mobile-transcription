@@ -3,6 +3,7 @@ import { downsampleTo16kInt16, int16ToBase64 } from '../utils/pcmUtils';
 export interface PcmChunkEvent {
   base64Pcm: string;
   rms: number;
+  pcm16: Int16Array;
 }
 
 const INLINE_WORKLET_CODE = `
@@ -247,6 +248,7 @@ export class MobileAudioCapture {
       onChunk({
         base64Pcm: int16ToBase64(pcm16),
         rms,
+        pcm16,
       });
     };
 

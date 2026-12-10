@@ -14,9 +14,11 @@ import {
 import {
   FAST_TEXT_MODEL,
   ParallelTranslationQueue,
+  parseEcoUtteranceJson,
   streamFollowUpAnswer,
   streamStructuredSummary,
   SUMMARY_AND_QA_MODEL,
+  transcribeAndTranslateWavEco,
   translateUtteranceFast,
 } from '../services/geminiTextService';
 import { GeminiLiveTranscriber } from '../services/liveTranscriber';
@@ -28,6 +30,7 @@ import {
   resetDbConnectionForTests,
   saveSessionRecord,
 } from '../services/storage';
+import { EcoVadSegmenter, LiveVadStreamGate } from '../services/vadEngine';
 import {
   resolveBcp47LanguageCodes,
   type RecordingSessionRecord,
@@ -354,6 +357,8 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
     expect(migrated.apiKey).toBe('AIzaTestKey123');
     expect(migrated.defaultTemplate).toBe('lecture');
     expect(migrated.inputLanguage).toBe('en-US');
+    expect(migrated.transcriptionMode).toBe('live');
+    expect(migrated.vadEnabled).toBe(true);
   });
 
   it('resolves English and German BCP-47 languageCodes and passes them into GeminiLiveTranscriber setup', async () => {
@@ -495,5 +500,138 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summa
     expect(streamCalls[1].config).toEqual({
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
+  });
+});
+
+describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
+  it('LiveVadStreamGate drops silent chunks, replays 400ms pre-roll on speech onset, and flushes after 800ms hangover', () => {
+    const forwarded: string[] = [];
+    let pauseCount = 0;
+
+    const gate = new LiveVadStreamGate({
+      preRollChunks: 3,
+      hangoverChunks: 4,
+      minOnsetRms: 0.03,
+      onForwardChunk: (b64) => forwarded.push(b64),
+      onSilencePause: () => {
+        pauseCount++;
+      },
+    });
+
+    // 6 silent chunks: only last 3 should remain in pre-roll, 0 forwarded
+    for (let i = 1; i <= 6; i++) {
+      gate.processChunk({ base64Pcm: `sil-${i}`, rms: 0.008 });
+    }
+    expect(forwarded).toHaveLength(0);
+
+    // Speech onset! Must replay sil-4, sil-5, sil-6 + v-1, v-2
+    gate.processChunk({ base64Pcm: 'v-1', rms: 0.18 });
+    gate.processChunk({ base64Pcm: 'v-2', rms: 0.22 });
+    expect(forwarded).toEqual(['sil-4', 'sil-5', 'sil-6', 'v-1', 'v-2']);
+    expect(gate.getStats().isSpeaking).toBe(true);
+
+    // 4 hangover silent chunks -> forwarded during hangover, then triggers onSilencePause
+    for (let i = 1; i <= 4; i++) {
+      gate.processChunk({ base64Pcm: `tail-${i}`, rms: 0.005 });
+    }
+    expect(pauseCount).toBe(1);
+    expect(gate.getStats().isSpeaking).toBe(false);
+
+    // Subsequent silence is 100% dropped
+    for (let i = 1; i <= 10; i++) {
+      gate.processChunk({ base64Pcm: `drop-${i}`, rms: 0.005 });
+    }
+    expect(forwarded).toHaveLength(9);
+    expect(gate.getSavedPercent()).toBeGreaterThanOrEqual(55);
+  });
+
+  it('EcoVadSegmenter ignores single-frame clicks, slices spoken sentences at pauses, and flushes trailing speech on stop', () => {
+    const emitted: Array<{ wavBase64: string; startOffsetMs: number; durationMs: number }> = [];
+    const sampleChunk = new Int16Array(1600);
+
+    const segmenter = new EcoVadSegmenter({
+      preRollChunks: 2,
+      pauseCutChunks: 4,
+      minSpeechActiveChunks: 2,
+      minOnsetRms: 0.03,
+      onUtteranceWav: (u) => emitted.push(u),
+    });
+
+    // Leading silence (500ms)
+    for (let i = 1; i <= 5; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.008 }, i * 100);
+    }
+
+    // Isolated 100ms desk tap followed by silence -> must be discarded (< minSpeechActiveChunks)
+    segmenter.processChunk({ pcm16: sampleChunk, rms: 0.12 }, 600);
+    for (let i = 7; i <= 11; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.006 }, i * 100);
+    }
+    expect(emitted).toHaveLength(0);
+
+    // Real 400ms spoken phrase followed by 400ms pause -> emits valid RIFF WAV
+    for (let i = 12; i <= 15; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.25 }, i * 100);
+    }
+    for (let i = 16; i <= 19; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.006 }, i * 100);
+    }
+    expect(emitted).toHaveLength(1);
+    expect(atob(emitted[0].wavBase64).slice(0, 4)).toBe('RIFF');
+    expect(emitted[0].startOffsetMs).toBeLessThanOrEqual(1100);
+
+    // Trailing phrase right before user hits Stop -> flushRemaining() emits immediately
+    segmenter.processChunk({ pcm16: sampleChunk, rms: 0.21 }, 2200);
+    segmenter.processChunk({ pcm16: sampleChunk, rms: 0.19 }, 2300);
+    segmenter.flushRemaining();
+    expect(emitted).toHaveLength(2);
+    expect(segmenter.getSavedPercent()).toBeGreaterThan(30);
+  });
+
+  it('parseEcoUtteranceJson & transcribeAndTranslateWavEco extract verbatim + translation in a single Flash-Lite request', async () => {
+    expect(parseEcoUtteranceJson('{"verbatim": "", "translation": "", "language": ""}')).toEqual({
+      verbatimText: '',
+      translatedText: '',
+    });
+
+    const fenced = parseEcoUtteranceJson(
+      '```json\n{"verbatim": "Guten Morgen zusammen", "translation": "大家早安", "language": "de-DE"}\n```'
+    );
+    expect(fenced).toEqual({
+      verbatimText: 'Guten Morgen zusammen',
+      translatedText: '大家早安',
+      detectedLanguage: 'de-DE',
+    });
+
+    let callCount = 0;
+    const mockAi = {
+      models: {
+        generateContent: async () => {
+          callCount++;
+          return {
+            text: JSON.stringify({
+              verbatim: 'Quota saver cuts cost by eighty percent.',
+              translation: '省額度模式可降低八成費用。',
+              language: 'en-US',
+            }),
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const res = await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: encodePcmChunksToWavBase64([new Int16Array(160)], 16000),
+      inputLanguage: 'en-US',
+      targetLanguage: '繁體中文',
+      customVocabulary: 'FlashNote',
+      recentContext: ['Previous sentence'],
+      clientFactory: () => mockAi,
+    });
+
+    expect(callCount).toBe(1);
+    expect(res.verbatimText).toBe('Quota saver cuts cost by eighty percent.');
+    expect(res.translatedText).toBe('省額度模式可降低八成費用。');
+    expect(res.detectedLanguage).toBe('en-US');
   });
 });

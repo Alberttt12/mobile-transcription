@@ -64,6 +64,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   targetLanguage: '繁體中文',
   defaultTemplate: 'lecture',
   customVocabulary: '',
+  transcriptionMode: 'live',
+  vadEnabled: true,
 };
 
 export function loadAppSettings(): AppSettings {
@@ -82,6 +84,7 @@ export function loadAppSettings(): AppSettings {
       parsed.inputLanguage === 'auto'
         ? parsed.inputLanguage
         : 'en-US';
+    const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
 
     const nextSettings: AppSettings = {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
@@ -92,6 +95,8 @@ export function loadAppSettings(): AppSettings {
         : 'lecture',
       customVocabulary:
         typeof parsed.customVocabulary === 'string' ? parsed.customVocabulary : '',
+      transcriptionMode: validMode,
+      vadEnabled: typeof parsed.vadEnabled === 'boolean' ? parsed.vadEnabled : true,
     };
     if (!alreadyMigrated) {
       localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');

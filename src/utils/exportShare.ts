@@ -1,4 +1,7 @@
-import type { RecordingSessionRecord } from '../types/recording';
+import {
+  getTranscriptionModeLabel,
+  type RecordingSessionRecord,
+} from '../types/recording';
 import { formatElapsedTimestamp } from './pcmUtils';
 
 export function buildMarkdownReport(record: RecordingSessionRecord): string {
@@ -11,6 +14,17 @@ export function buildMarkdownReport(record: RecordingSessionRecord): string {
     `# ${record.title}`,
     `- 錄音時間：${dateStr}（長度 ${durationStr}）`,
   ];
+
+  if (record.transcriptionMode) {
+    const vadSuffix =
+      record.latencyMetrics?.vadSavedPercent !== undefined &&
+      record.latencyMetrics.vadSavedPercent > 0
+        ? `（本地 VAD 靜音節省 ${record.latencyMetrics.vadSavedPercent}% 音訊）`
+        : '';
+    lines.push(
+      `- 轉錄模式：${getTranscriptionModeLabel(record.transcriptionMode)}${vadSuffix}`
+    );
+  }
 
   if (record.latencyMetrics?.stopToCompleteMs !== undefined) {
     lines.push(

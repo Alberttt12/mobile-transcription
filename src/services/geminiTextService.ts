@@ -95,6 +95,134 @@ export async function transcribeWavFallbackFast(params: {
   return (response.text ?? '').trim();
 }
 
+export interface EcoUtteranceResult {
+  verbatimText: string;
+  translatedText: string;
+  detectedLanguage?: string;
+}
+
+/**
+ * Parses JSON output from Eco single-call Flash-Lite audio transcription + translation,
+ * gracefully handling markdown code fences or empty/noise-only clips.
+ */
+export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleaned) {
+    return { verbatimText: '', translatedText: '' };
+  }
+
+  try {
+    const parsed = JSON.parse(cleaned) as {
+      verbatim?: unknown;
+      translation?: unknown;
+      language?: unknown;
+    };
+    const verbatimText =
+      typeof parsed.verbatim === 'string' ? parsed.verbatim.trim() : '';
+    if (!verbatimText) {
+      return { verbatimText: '', translatedText: '' };
+    }
+    const translatedText =
+      typeof parsed.translation === 'string' && parsed.translation.trim()
+        ? parsed.translation.trim()
+        : verbatimText;
+    const detectedLanguage =
+      typeof parsed.language === 'string' && parsed.language.trim()
+        ? parsed.language.trim()
+        : undefined;
+    return {
+      verbatimText,
+      translatedText,
+      ...(detectedLanguage ? { detectedLanguage } : {}),
+    };
+  } catch {
+    return {
+      verbatimText: cleaned,
+      translatedText: cleaned,
+    };
+  }
+}
+
+/**
+ * Quota-Saver ("超省額度") single-call audio pipeline:
+ * Sends a VAD-trimmed spoken utterance WAV to `gemini-3.5-flash-lite` ($0.30/1M audio input)
+ * and extracts BOTH verbatim transcript and polished target-language translation in one pass,
+ * reducing total API token spend by ~80%.
+ */
+export async function transcribeAndTranslateWavEco(params: {
+  apiKey: string;
+  wavBase64: string;
+  inputLanguage?: InputLanguageMode;
+  targetLanguage: TargetLanguage;
+  customVocabulary?: string;
+  recentContext?: string[];
+  clientFactory?: (apiKey: string) => GoogleGenAI;
+}): Promise<EcoUtteranceResult> {
+  const {
+    apiKey,
+    wavBase64,
+    inputLanguage,
+    targetLanguage,
+    customVocabulary,
+    recentContext = [],
+    clientFactory,
+  } = params;
+
+  const ai = clientFactory ? clientFactory(apiKey) : createClient(apiKey);
+  const langHintStr = describeSourceLanguageHint(inputLanguage);
+  const langHint = langHintStr ? `\n主要語音語言提示：${langHintStr}。` : '';
+  const vocabHint = customVocabulary?.trim()
+    ? `\n專有名詞詞庫提示：${customVocabulary.trim()}。`
+    : '';
+  const contextBlock =
+    recentContext.length > 0
+      ? `\n前文脈絡（僅供專有名詞與代名詞一致性參考，切勿重複輸出前文）：\n${recentContext
+          .slice(-3)
+          .map((c, idx) => `${idx + 1}. ${c}`)
+          .join('\n')}`
+      : '';
+
+  const translationRule =
+    targetLanguage === '繁體中文'
+      ? '將該句精準翻譯（或潤飾）為自然通順的台灣慣用繁體中文，自動濾除口語贅詞（如 um, uh, äh, ähm, 那個），並保留專業術語精確性。'
+      : `Naturally and accurately translate (or polish) the utterance into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns.`;
+
+  const prompt = `請聽取這段語音，一次完成「原文逐字稿」與「${targetLanguage}翻譯」，並嚴格以 JSON 物件回覆，格式如下：
+{"verbatim": "原音逐字稿", "translation": "${targetLanguage}譯文", "language": "BCP-47語言代碼如en-US或de-DE或cmn-Hant-TW"}
+
+規則：
+1. "verbatim"：忠實保留說話者的原語言文字與專有名詞拼寫。若音訊中完全只有背景雜音、呼吸聲、咳嗽或靜音而無可辨識人聲詞彙，請務必回傳 {"verbatim": "", "translation": "", "language": ""}。
+2. "translation"：${translationRule}${langHint}${vocabHint}${contextBlock}`;
+
+  const response = await ai.models.generateContent({
+    model: FAST_TEXT_MODEL,
+    contents: [
+      {
+        inlineData: {
+          mimeType: 'audio/wav',
+          data: wavBase64,
+        },
+      },
+      {
+        text: prompt,
+      },
+    ],
+    config: {
+      responseMimeType: 'application/json',
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+
+  return parseEcoUtteranceJson(response.text ?? '');
+}
+
 /**
  * Translates a single finalized utterance into polished TargetLanguage (default: 繁體中文)
  * while recording is still active, using preceding utterances for terminology consistency.

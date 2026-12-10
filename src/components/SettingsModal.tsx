@@ -1,10 +1,20 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, ExternalLink, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  Leaf,
+  ShieldCheck,
+  X,
+  Zap,
+} from 'lucide-react';
 import type {
   AppSettings,
   InputLanguageMode,
   SummaryTemplate,
   TargetLanguage,
+  TranscriptionMode,
 } from '../types/recording';
 import { verifyGeminiApiKey } from '../services/geminiTextService';
 
@@ -45,6 +55,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleModeSelect = (mode: TranscriptionMode) => {
+    setDraft((prev) => ({
+      ...prev,
+      transcriptionMode: mode,
+    }));
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onSave({
@@ -53,6 +70,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
     onClose();
   };
+
+  const isEco = draft.transcriptionMode === 'eco';
 
   return (
     <div className="backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="設定">
@@ -147,6 +166,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="field-group">
+          <span className="field-label">轉錄引擎與 API 額度節省模式</span>
+          <div className="settings-mode-grid" role="radiogroup" aria-label="轉錄模式">
+            <button
+              id="settings-mode-live"
+              type="button"
+              role="radio"
+              aria-checked={!isEco}
+              className={`settings-mode-card ${!isEco ? 'is-selected is-live' : ''}`}
+              onClick={() => handleModeSelect('live')}
+            >
+              <div className="settings-mode-title">
+                <Zap size={14} />
+                <span>極速逐字模式</span>
+              </div>
+              <p className="settings-mode-desc">
+                採用 Transcribe Live 邊講邊逐字跳動，適合重要會議與遠距收音（$10 約可錄 20～28 小時）。
+              </p>
+            </button>
+
+            <button
+              id="settings-mode-eco"
+              type="button"
+              role="radio"
+              aria-checked={isEco}
+              className={`settings-mode-card ${isEco ? 'is-selected is-eco' : ''}`}
+              onClick={() => handleModeSelect('eco')}
+            >
+              <div className="settings-mode-title">
+                <Leaf size={14} />
+                <span>超省額度模式（省 ~80%）</span>
+              </div>
+              <p className="settings-mode-desc">
+                本地 VAD 停頓斷句 ＋ Flash-Lite 一次合併轉譯，講完整句跳出（$10 約可錄 75～100 小時）。
+              </p>
+            </button>
+          </div>
+
+          <label className="vad-setting-row" htmlFor="checkbox-vad-enabled">
+            <div className="vad-setting-copy">
+              <span className="vad-setting-heading">
+                <ShieldCheck size={14} />
+                本地 VAD 靜音自動過濾（400ms 預緩衝防吃字）
+              </span>
+              <span className="field-hint">
+                {isEco
+                  ? '超省額度模式自動強制啟用本地 VAD 斷句，靜音期間 0 Token 消耗。'
+                  : '啟用後沒人說話時自動暫停傳送音訊封包，省下 25%～45% 額度；若坐大講堂後排聲音極微弱可關閉。'}
+              </span>
+            </div>
+            <input
+              id="checkbox-vad-enabled"
+              type="checkbox"
+              className="vad-checkbox"
+              checked={isEco ? true : draft.vadEnabled}
+              disabled={isEco}
+              onChange={(e) =>
+                setDraft({ ...draft, vadEnabled: e.target.checked })
+              }
+            />
+          </label>
+        </div>
+
+        <div className="field-group">
           <label className="field-label" htmlFor="select-input-language">
             主要聲音輸入語言（提高語音辨識準確率）
           </label>
@@ -229,7 +311,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }
           />
           <p className="field-hint">
-            直接注入 Gemini 3.5 Transcribe Live 語音偏置引擎，大幅提升人名、公司縮寫與技術術語辨識率。
+            直接注入語音辨識偏置與提示詞，大幅提升人名、公司縮寫與技術術語辨識率。
           </p>
         </div>
 

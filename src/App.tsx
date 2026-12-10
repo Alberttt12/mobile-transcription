@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Clock, Mic, Play, Settings, Zap } from 'lucide-react';
+import { Clock, Leaf, Mic, Play, Settings, ShieldCheck, Zap } from 'lucide-react';
 import { BilingualTranscriptList } from './components/BilingualTranscriptList';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { RecorderDock } from './components/RecorderDock';
@@ -14,6 +14,7 @@ import {
   ParallelTranslationQueue,
   streamFollowUpAnswer,
   streamStructuredSummary,
+  transcribeAndTranslateWavEco,
   transcribeWavFallbackFast,
   translateUtteranceFast,
 } from './services/geminiTextService';
@@ -26,6 +27,7 @@ import {
   saveAppSettings,
   saveSessionRecord,
 } from './services/storage';
+import { EcoVadSegmenter, LiveVadStreamGate } from './services/vadEngine';
 import {
   resolveBcp47LanguageCodes,
   type AppSettings,
@@ -35,6 +37,7 @@ import {
   type RecorderPhase,
   type RecordingSessionRecord,
   type SummaryTemplate,
+  type TranscriptionMode,
   type TranscriptSegment,
   type TranscriptViewMode,
 } from './types/recording';
@@ -82,6 +85,9 @@ export const App: React.FC = () => {
 
   const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID());
   const [sessionCreatedAt, setSessionCreatedAt] = useState<number>(() => Date.now());
+  const [sessionMode, setSessionMode] = useState<TranscriptionMode>(
+    () => loadAppSettings().transcriptionMode
+  );
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [interimText, setInterimText] = useState<string>('');
   const [summaryTemplate, setSummaryTemplate] = useState<SummaryTemplate>(
@@ -95,6 +101,9 @@ export const App: React.FC = () => {
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [audioRms, setAudioRms] = useState<number>(0);
   const [isWakeLockActive, setIsWakeLockActive] = useState<boolean>(false);
+  const [isVadSpeaking, setIsVadSpeaking] = useState<boolean>(false);
+  const [vadSavedPercent, setVadSavedPercent] = useState<number>(0);
+  const [pendingEcoUtterances, setPendingEcoUtterances] = useState<number>(0);
   const [latencyMetrics, setLatencyMetrics] = useState<LatencyMetrics | undefined>(
     undefined
   );
@@ -117,7 +126,14 @@ export const App: React.FC = () => {
     new PreConnectRingBuffer<PcmChunkEvent>(65)
   );
   const transcriberRef = useRef<GeminiLiveTranscriber | null>(null);
+  const liveVadGateRef = useRef<LiveVadStreamGate | null>(null);
+  const ecoSegmenterRef = useRef<EcoVadSegmenter | null>(null);
+  const recordingModeRef = useRef<TranscriptionMode>(settings.transcriptionMode);
+  const sessionGenerationRef = useRef<number>(0);
   const translationQueueRef = useRef<ParallelTranslationQueue>(
+    new ParallelTranslationQueue(3)
+  );
+  const ecoQueueRef = useRef<ParallelTranslationQueue>(
     new ParallelTranslationQueue(3)
   );
   const recordingStartAtRef = useRef<number>(0);
@@ -187,6 +203,7 @@ export const App: React.FC = () => {
         createdAt,
         durationMs: overrides?.durationMs ?? elapsedMs,
         inputLanguage: settingsRef.current.inputLanguage,
+        transcriptionMode: overrides?.transcriptionMode ?? sessionMode,
         targetLanguage: settingsRef.current.targetLanguage,
         summaryTemplate: overrides?.summaryTemplate ?? summaryTemplate,
         segments: currentSegments,
@@ -205,6 +222,7 @@ export const App: React.FC = () => {
       refreshHistory,
       sessionCreatedAt,
       sessionId,
+      sessionMode,
       summaryMarkdown,
       summaryTemplate,
     ]
@@ -213,6 +231,7 @@ export const App: React.FC = () => {
   const enqueueSegmentTranslation = useCallback((seg: TranscriptSegment) => {
     const apiKey = settingsRef.current.apiKey.trim();
     if (!apiKey) return;
+    const gen = sessionGenerationRef.current;
 
     const recentContext = segmentsRef.current
       .filter((s) => s.id !== seg.id)
@@ -228,6 +247,7 @@ export const App: React.FC = () => {
           targetLanguage: settingsRef.current.targetLanguage,
           recentContext,
         });
+        if (sessionGenerationRef.current !== gen) return;
         segmentsRef.current = segmentsRef.current.map((item) =>
           item.id === seg.id
             ? { ...item, translatedText: translated, translationStatus: 'done' }
@@ -235,6 +255,7 @@ export const App: React.FC = () => {
         );
         setSegments([...segmentsRef.current]);
       } catch {
+        if (sessionGenerationRef.current !== gen) return;
         segmentsRef.current = segmentsRef.current.map((item) =>
           item.id === seg.id ? { ...item, translationStatus: 'error' } : item
         );
@@ -243,13 +264,70 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const enqueueEcoUtterance = useCallback(
+    (wavBase64: string, startOffsetMs: number) => {
+      const apiKey = settingsRef.current.apiKey.trim();
+      if (!apiKey) return;
+      const gen = sessionGenerationRef.current;
+
+      setPendingEcoUtterances((n) => n + 1);
+      ecoQueueRef.current.enqueue(async () => {
+        try {
+          const recentContext = segmentsRef.current
+            .slice(-3)
+            .map((s) => s.verbatimText);
+          const result = await transcribeAndTranslateWavEco({
+            apiKey,
+            wavBase64,
+            inputLanguage: settingsRef.current.inputLanguage,
+            targetLanguage: settingsRef.current.targetLanguage,
+            customVocabulary: settingsRef.current.customVocabulary,
+            recentContext,
+          });
+          if (sessionGenerationRef.current !== gen) return;
+          if (!result.verbatimText) return;
+
+          const newSegment: TranscriptSegment = {
+            id: crypto.randomUUID(),
+            timestampMs: startOffsetMs,
+            formattedTime: formatElapsedTimestamp(startOffsetMs),
+            verbatimText: result.verbatimText,
+            translatedText: result.translatedText,
+            translationStatus: 'done',
+            detectedLanguage: result.detectedLanguage,
+          };
+
+          const updated = [...segmentsRef.current, newSegment].sort(
+            (a, b) => a.timestampMs - b.timestampMs
+          );
+          segmentsRef.current = updated;
+          setSegments(updated);
+        } catch (err) {
+          if (sessionGenerationRef.current !== gen) return;
+          setErrorBanner(
+            err instanceof Error
+              ? `省額度語句轉譯失敗：${err.message}`
+              : '省額度語句轉譯失敗，請檢查網路或 API Key。'
+          );
+        } finally {
+          if (sessionGenerationRef.current === gen) {
+            setPendingEcoUtterances((n) => Math.max(0, n - 1));
+          }
+        }
+      });
+    },
+    []
+  );
+
   const resetSessionWorkspace = useCallback(() => {
     clearDemoTimers();
+    sessionGenerationRef.current += 1;
     setIsDemoSession(false);
     const freshId = crypto.randomUUID();
     const now = Date.now();
     setSessionId(freshId);
     setSessionCreatedAt(now);
+    setSessionMode(settingsRef.current.transcriptionMode);
     segmentsRef.current = [];
     setSegments([]);
     setInterimText('');
@@ -257,6 +335,9 @@ export const App: React.FC = () => {
     setChatMessages([]);
     setElapsedMs(0);
     setAudioRms(0);
+    setIsVadSpeaking(false);
+    setVadSavedPercent(0);
+    setPendingEcoUtterances(0);
     setLatencyMetrics(undefined);
     setErrorBanner('');
     setStatusNotice('');
@@ -274,6 +355,11 @@ export const App: React.FC = () => {
     }
 
     resetSessionWorkspace();
+    const activeMode = settingsRef.current.transcriptionMode;
+    const useVad = settingsRef.current.vadEnabled;
+    recordingModeRef.current = activeMode;
+    setSessionMode(activeMode);
+
     setPhase('CONNECTING');
     setErrorBanner('');
 
@@ -282,9 +368,57 @@ export const App: React.FC = () => {
     setSessionCreatedAt(startedAt);
 
     ringBufferRef.current.clear();
+    liveVadGateRef.current = null;
+    ecoSegmenterRef.current = null;
+
     const audioCapture = new MobileAudioCapture();
     audioCaptureRef.current = audioCapture;
 
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    timerIntervalRef.current = setInterval(() => {
+      setElapsedMs(Date.now() - recordingStartAtRef.current);
+    }, 200);
+
+    // Branch 1: Quota-Saver ("超省額度") Mode — Local VAD sentence slicing + single-call Flash-Lite (~80% cheaper)
+    if (activeMode === 'eco') {
+      const ecoSegmenter = new EcoVadSegmenter({
+        onUtteranceWav: ({ wavBase64, startOffsetMs }) => {
+          enqueueEcoUtterance(wavBase64, startOffsetMs);
+        },
+        onActivityChange: (speaking, savedPct) => {
+          setIsVadSpeaking(speaking);
+          setVadSavedPercent(savedPct);
+        },
+      });
+      ecoSegmenterRef.current = ecoSegmenter;
+
+      try {
+        await audioCapture.start(
+          (chunk) => {
+            setAudioRms(chunk.rms);
+            const offsetMs = Math.max(0, Date.now() - recordingStartAtRef.current);
+            ecoSegmenter.processChunk(chunk, offsetMs);
+          },
+          (locked) => setIsWakeLockActive(locked)
+        );
+        setPhase('RECORDING');
+      } catch (err) {
+        if (timerIntervalRef.current) {
+          clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        await audioCapture.stop();
+        ecoSegmenterRef.current = null;
+        setAudioRms(0);
+        setPhase('IDLE');
+        setErrorBanner(
+          err instanceof Error ? err.message : '啟動麥克風失敗，請確認錄音權限。'
+        );
+      }
+      return;
+    }
+
+    // Branch 2: Ultra-Fast Verbatim ("極速逐字") Mode — Gemini 3.5 Transcribe Live WebSocket + Optional Local VAD Gate
     const customVocab = settingsRef.current.customVocabulary
       .split(/[,，\n]/)
       .map((s) => s.trim())
@@ -301,9 +435,25 @@ export const App: React.FC = () => {
       callbacks: {
         onSetupReady: () => {
           setPhase('RECORDING');
-          ringBufferRef.current.attachConsumerAndFlush((chunk) => {
-            transcriber.sendPcmChunk(chunk.base64Pcm);
-          });
+          if (useVad) {
+            const vadGate = new LiveVadStreamGate({
+              onForwardChunk: (b64) => transcriber.sendPcmChunk(b64),
+              onSilencePause: () => transcriber.notifySilencePause(),
+              onGateStateChange: (speaking, savedPct) => {
+                setIsVadSpeaking(speaking);
+                setVadSavedPercent(savedPct);
+              },
+            });
+            liveVadGateRef.current = vadGate;
+            ringBufferRef.current.attachConsumerAndFlush((chunk) => {
+              vadGate.processChunk(chunk);
+            });
+          } else {
+            setIsVadSpeaking(true);
+            ringBufferRef.current.attachConsumerAndFlush((chunk) => {
+              transcriber.sendPcmChunk(chunk.base64Pcm);
+            });
+          }
         },
         onInterimTranscript: (text) => {
           setInterimText(text);
@@ -333,11 +483,6 @@ export const App: React.FC = () => {
     });
     transcriberRef.current = transcriber;
 
-    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-    timerIntervalRef.current = setInterval(() => {
-      setElapsedMs(Date.now() - recordingStartAtRef.current);
-    }, 200);
-
     try {
       // Launch mic capture (0ms ring-buffered) and WebSocket handshake concurrently!
       await Promise.all([
@@ -357,6 +502,7 @@ export const App: React.FC = () => {
       }
       await audioCapture.stop();
       transcriber.close();
+      liveVadGateRef.current = null;
       ringBufferRef.current.clear();
       setAudioRms(0);
       setPhase('IDLE');
@@ -364,7 +510,7 @@ export const App: React.FC = () => {
         err instanceof Error ? err.message : '啟動麥克風或 Gemini 連線失敗。'
       );
     }
-  }, [enqueueSegmentTranslation, resetSessionWorkspace]);
+  }, [enqueueEcoUtterance, enqueueSegmentTranslation, resetSessionWorkspace]);
 
   const handleStopRecording = useCallback(async () => {
     if (isDemoSession) {
@@ -375,30 +521,49 @@ export const App: React.FC = () => {
       }
       setInterimText('');
       setAudioRms(0);
+      setIsVadSpeaking(false);
+      setPendingEcoUtterances(0);
       setPhase('FINALIZING');
       setActiveTab('summary');
       setIsSummarizing(true);
-      const demoSummary = `### 💡 主要重點
-- 行動端錄音架構採用 **Gemini 3.5 Transcribe Live** 即時串流，停止後 **2 秒內**完成全套輸出。
-- 透過「邊錄邊逐句翻譯」機制，解決長演講或課堂錄音結束後等待全文翻譯的時間瓶頸。
+      const demoMode = recordingModeRef.current;
+      const demoSummary =
+        demoMode === 'eco'
+          ? `### 💡 主要重點
+- **超省額度模式**結合「本地 VAD 停頓斷句」與 **Gemini 3.5 Flash-Lite** 單次合併轉譯，省下約 **80% API 額度**。
+- 每月 **$10 USD** 預算即可錄製長達 **75 ～ 100 小時**的課程、演講與會議。
 
 ### 📌 關鍵觀點與知識脈絡
-- **[00:01]** 傳統錄完才整檔上傳超過 2 分鐘就會突破 5 秒上限，改用 100ms PCM WebSocket 串流徹底消除上傳等待。
+- **[00:01]** 靜音與停頓期間完全不送出任何封包（0 Token 消耗），並內建 **400ms 預緩衝**確保開口首字不漏聽。
+- **[00:03]** 每講完一句話約 1 秒內即同步貼出「原音逐字稿 ＋ 台灣繁體中文譯文」，按下停止同樣於 **2 秒內**產出重點摘要。
+
+### 🔍 重要專有名詞與數據
+- **Flash-Lite 音訊單價**：僅 $0.30 / 百萬 Tokens（較專用串流模型便宜逾 10 倍）。
+- **省流效率**：本次示範自動過濾了 **42%** 的靜音空檔。`
+          : `### 💡 主要重點
+- 行動端錄音架構採用 **Gemini 3.5 Transcribe Live** 即時串流搭配**本地 VAD 靜音過濾**，停止後 **2 秒內**完成全套輸出。
+- 透過「邊錄邊逐句翻譯」與靜音自動暫停封包機制，兼顧 0.2 秒逐字跳動體驗與省流效益。
+
+### 📌 關鍵觀點與知識脈絡
+- **[00:01]** 本地 VAD 內建 **400ms 前置緩衝**，有人說話時逐字串流，安靜滿 800ms 自動暫停傳送音訊封包。
 - **[00:03]** 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步整理為繁體中文，兼顧原音忠實度與閱讀流暢度。
 
 ### 🔍 重要專有名詞與數據
 - **16kHz 16-bit PCM**：Gemini Live API 最佳低延遲串流音訊規格。
-- **< 5 秒目標**：停止錄音後完成最後一句收尾與全文重點條列的時間上限。`;
+- **VAD 靜音節省**：自動省下課堂與會議中 **25% ～ 45%** 的無效空錄 Token。`;
+
       setTimeout(async () => {
         setSummaryMarkdown(demoSummary);
         setIsSummarizing(false);
         const metrics: LatencyMetrics = {
           stopToTranscriptMs: 180,
           stopToCompleteMs: 1120,
+          vadSavedPercent: 42,
         };
         setLatencyMetrics(metrics);
         setPhase('COMPLETED');
         await persistCurrentRecord({
+          transcriptionMode: demoMode,
           summaryMarkdown: demoSummary,
           latencyMetrics: metrics,
         });
@@ -417,12 +582,16 @@ export const App: React.FC = () => {
 
     setPhase('FINALIZING');
     setAudioRms(0);
+    setIsVadSpeaking(false);
     setIsSummarizing(true);
     setActiveTab('summary');
 
     const stopwatchTimer = setInterval(() => {
       setFinalizingTickMs(Math.round(performance.now() - tStop));
     }, 80);
+
+    const activeMode = recordingModeRef.current;
+    let capturedVadSavedPercent: number | undefined;
 
     try {
       const activeCapture = audioCaptureRef.current;
@@ -432,34 +601,72 @@ export const App: React.FC = () => {
       audioCaptureRef.current = null;
       ringBufferRef.current.clear();
 
-      if (transcriberRef.current) {
-        await transcriberRef.current.stopAndFlush();
-        transcriberRef.current = null;
-      }
-
       const apiKey = settingsRef.current.apiKey.trim();
 
-      // Safety net: if Live stream produced 0 segments on an ultra-short clip despite audible voice,
-      // transcribe directly from the in-memory WAV buffer in ~1s so no speech is ever lost!
-      if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
-        const recoveredText = await transcribeWavFallbackFast({
-          apiKey,
-          wavBase64: fallbackWavBase64,
-          inputLanguage: settingsRef.current.inputLanguage,
-          customVocabulary: settingsRef.current.customVocabulary,
-        });
-        if (recoveredText) {
-          const recoveredSeg: TranscriptSegment = {
-            id: crypto.randomUUID(),
-            timestampMs: 0,
-            formattedTime: '00:00',
-            verbatimText: recoveredText,
-            translatedText: '',
-            translationStatus: 'pending',
-          };
-          segmentsRef.current = [recoveredSeg];
-          setSegments([recoveredSeg]);
-          enqueueSegmentTranslation(recoveredSeg);
+      if (activeMode === 'eco') {
+        if (ecoSegmenterRef.current) {
+          ecoSegmenterRef.current.flushRemaining();
+          capturedVadSavedPercent = ecoSegmenterRef.current.getSavedPercent();
+          ecoSegmenterRef.current = null;
+        }
+        await ecoQueueRef.current.waitForIdle(3600);
+        setPendingEcoUtterances(0);
+
+        if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
+          const recovered = await transcribeAndTranslateWavEco({
+            apiKey,
+            wavBase64: fallbackWavBase64,
+            inputLanguage: settingsRef.current.inputLanguage,
+            targetLanguage: settingsRef.current.targetLanguage,
+            customVocabulary: settingsRef.current.customVocabulary,
+          });
+          if (recovered.verbatimText) {
+            const recoveredSeg: TranscriptSegment = {
+              id: crypto.randomUUID(),
+              timestampMs: 0,
+              formattedTime: '00:00',
+              verbatimText: recovered.verbatimText,
+              translatedText: recovered.translatedText,
+              translationStatus: 'done',
+              detectedLanguage: recovered.detectedLanguage,
+            };
+            segmentsRef.current = [recoveredSeg];
+            setSegments([recoveredSeg]);
+          }
+        }
+      } else {
+        if (liveVadGateRef.current) {
+          capturedVadSavedPercent = liveVadGateRef.current.getSavedPercent();
+          liveVadGateRef.current = null;
+        }
+
+        if (transcriberRef.current) {
+          await transcriberRef.current.stopAndFlush();
+          transcriberRef.current = null;
+        }
+
+        // Safety net: if Live stream produced 0 segments on an ultra-short clip despite audible voice,
+        // transcribe directly from the in-memory WAV buffer in ~1s so no speech is ever lost!
+        if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
+          const recoveredText = await transcribeWavFallbackFast({
+            apiKey,
+            wavBase64: fallbackWavBase64,
+            inputLanguage: settingsRef.current.inputLanguage,
+            customVocabulary: settingsRef.current.customVocabulary,
+          });
+          if (recoveredText) {
+            const recoveredSeg: TranscriptSegment = {
+              id: crypto.randomUUID(),
+              timestampMs: 0,
+              formattedTime: '00:00',
+              verbatimText: recoveredText,
+              translatedText: '',
+              translationStatus: 'pending',
+            };
+            segmentsRef.current = [recoveredSeg];
+            setSegments([recoveredSeg]);
+            enqueueSegmentTranslation(recoveredSeg);
+          }
         }
       }
 
@@ -485,6 +692,9 @@ export const App: React.FC = () => {
       const metrics: LatencyMetrics = {
         stopToTranscriptMs,
         stopToCompleteMs,
+        ...(capturedVadSavedPercent !== undefined
+          ? { vadSavedPercent: capturedVadSavedPercent }
+          : {}),
       };
 
       setSummaryMarkdown(finalSummary);
@@ -493,6 +703,7 @@ export const App: React.FC = () => {
 
       await persistCurrentRecord({
         durationMs: finalDurationMs,
+        transcriptionMode: activeMode,
         segments: [...segmentsRef.current],
         summaryMarkdown: finalSummary,
         latencyMetrics: metrics,
@@ -505,6 +716,7 @@ export const App: React.FC = () => {
     } finally {
       clearInterval(stopwatchTimer);
       setIsSummarizing(false);
+      setPendingEcoUtterances(0);
     }
   }, [
     clearDemoTimers,
@@ -516,16 +728,70 @@ export const App: React.FC = () => {
 
   const handleRunInteractiveDemo = useCallback(() => {
     resetSessionWorkspace();
+    const demoMode = settingsRef.current.transcriptionMode;
+    recordingModeRef.current = demoMode;
+    setSessionMode(demoMode);
     setIsDemoSession(true);
     setPhase('RECORDING');
+    setIsVadSpeaking(true);
     const startedAt = Date.now();
     recordingStartAtRef.current = startedAt;
 
     if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
     timerIntervalRef.current = setInterval(() => {
       setElapsedMs(Date.now() - recordingStartAtRef.current);
-      setAudioRms(0.28 + Math.random() * 0.55);
+      setAudioRms(0.22 + Math.random() * 0.52);
     }, 150);
+
+    if (demoMode === 'eco') {
+      const t1 = setTimeout(() => {
+        setIsVadSpeaking(false);
+        setVadSavedPercent(31);
+        setPendingEcoUtterances(1);
+      }, 1150);
+
+      const t2 = setTimeout(() => {
+        setPendingEcoUtterances(0);
+        const seg1: TranscriptSegment = {
+          id: crypto.randomUUID(),
+          timestampMs: 1200,
+          formattedTime: '00:01',
+          verbatimText:
+            'In Quota-Saver mode, local VAD slices each spoken sentence and skips silent gaps completely.',
+          translatedText:
+            '在超省額度模式下，本地 VAD 會自動切出每句人聲並完全跳過靜音空檔。',
+          translationStatus: 'done',
+          detectedLanguage: 'en-US',
+        };
+        segmentsRef.current = [seg1];
+        setSegments([seg1]);
+      }, 1850);
+
+      const t3 = setTimeout(() => {
+        setIsVadSpeaking(true);
+      }, 2250);
+
+      const t4 = setTimeout(() => {
+        setIsVadSpeaking(false);
+        setVadSavedPercent(42);
+        const seg2: TranscriptSegment = {
+          id: crypto.randomUUID(),
+          timestampMs: 3200,
+          formattedTime: '00:03',
+          verbatimText:
+            'Gemini 3.5 Flash-Lite 一次完成逐字稿跟繁中翻譯，每月 10 美金就能錄超過 80 小時。',
+          translatedText:
+            '由 Gemini 3.5 Flash-Lite 單次合併完成逐字稿與繁體中文翻譯，每月 $10 美金即可錄製超過 80 小時。',
+          translationStatus: 'done',
+          detectedLanguage: 'cmn-Hant-TW',
+        };
+        segmentsRef.current = [...segmentsRef.current, seg2];
+        setSegments([...segmentsRef.current]);
+      }, 3300);
+
+      demoTimersRef.current.push(t1, t2, t3, t4);
+      return;
+    }
 
     const t1 = setTimeout(() => {
       setInterimText('Okay team, let us review the mobile latency target...');
@@ -533,6 +799,8 @@ export const App: React.FC = () => {
 
     const t2 = setTimeout(() => {
       setInterimText('');
+      setIsVadSpeaking(false);
+      setVadSavedPercent(28);
       const seg1: TranscriptSegment = {
         id: crypto.randomUUID(),
         timestampMs: 1400,
@@ -563,19 +831,22 @@ export const App: React.FC = () => {
     }, 1350);
 
     const t3 = setTimeout(() => {
-      setInterimText('所以我們用 Gemini 3.5 Transcribe Live 邊錄邊轉，再搭配...');
+      setIsVadSpeaking(true);
+      setInterimText('所以我們用 Transcribe Live 搭配本地 VAD 靜音省流...');
     }, 2100);
 
     const t4 = setTimeout(() => {
       setInterimText('');
+      setIsVadSpeaking(false);
+      setVadSavedPercent(42);
       const seg2: TranscriptSegment = {
         id: crypto.randomUUID(),
         timestampMs: 3200,
         formattedTime: '00:03',
         verbatimText:
-          '所以我們那個直接用 Gemini 3.5 Transcribe Live 邊錄邊串流，再搭配 Flash-Lite 逐句背景翻成繁體中文。',
+          '所以我們直接用 Gemini 3.5 Transcribe Live 搭配本地 VAD 過濾靜音，再由 Flash-Lite 逐句翻成繁體中文。',
         translatedText:
-          '因此我們直接採用 Gemini 3.5 Transcribe Live 邊錄邊串流，並搭配 Flash-Lite 在背景逐句同步整理為繁體中文。',
+          '因此我們直接採用 Gemini 3.5 Transcribe Live 搭配本地 VAD 自動過濾靜音封包，並由 Flash-Lite 背景逐句整理為繁體中文。',
         translationStatus: 'done',
         detectedLanguage: 'cmn-Hant-TW',
       };
@@ -605,7 +876,15 @@ export const App: React.FC = () => {
       if (segmentsRef.current.length === 0 || phase !== 'COMPLETED') return;
 
       if (isDemoSession && !settingsRef.current.apiKey.trim()) {
-        showToast(`已切換至「${nextTemplate === 'meeting' ? '會議' : nextTemplate === 'lecture' ? '演講' : '靈感'}」模板`);
+        showToast(
+          `已切換至「${
+            nextTemplate === 'meeting'
+              ? '會議'
+              : nextTemplate === 'lecture'
+              ? '演講'
+              : '靈感'
+          }」模板`
+        );
         return;
       }
 
@@ -663,8 +942,12 @@ export const App: React.FC = () => {
       if (isDemoSession && !settingsRef.current.apiKey.trim()) {
         setTimeout(async () => {
           const demoReply =
-            '根據錄音 **[00:01]** 與 **[00:03]**，目標延遲為**按下停止後 5 秒內**完成所有輸出；架構上透過 **Gemini 3.5 Transcribe Live** 即時串流加上 **Flash-Lite** 背景逐句翻譯達成。';
-          const finalChat = [...chatMessages, userMsg, { ...placeholderMsg, content: demoReply }];
+            '根據錄音 **[00:01]** 與 **[00:03]**，系統透過**本地 VAD 靜音過濾**消除空錄消耗，並支援切換「極速逐字」與「超省額度（省 ~80%）」雙模式，按下停止皆於 **5 秒內**完成總結。';
+          const finalChat = [
+            ...chatMessages,
+            userMsg,
+            { ...placeholderMsg, content: demoReply },
+          ];
           setChatMessages(finalChat);
           setIsAskingQuestion(false);
           await persistCurrentRecord({ chatMessages: finalChat });
@@ -719,6 +1002,8 @@ export const App: React.FC = () => {
       title: deriveSessionTitle(segmentsRef.current, summaryMarkdown, sessionCreatedAt),
       createdAt: sessionCreatedAt,
       durationMs: elapsedMs,
+      inputLanguage: settings.inputLanguage,
+      transcriptionMode: sessionMode,
       targetLanguage: settings.targetLanguage,
       summaryTemplate,
       segments: segmentsRef.current,
@@ -732,6 +1017,8 @@ export const App: React.FC = () => {
     latencyMetrics,
     sessionCreatedAt,
     sessionId,
+    sessionMode,
+    settings.inputLanguage,
     settings.targetLanguage,
     summaryMarkdown,
     summaryTemplate,
@@ -741,6 +1028,7 @@ export const App: React.FC = () => {
     setIsDemoSession(false);
     setSessionId(rec.id);
     setSessionCreatedAt(rec.createdAt);
+    setSessionMode(rec.transcriptionMode ?? 'live');
     segmentsRef.current = rec.segments;
     setSegments(rec.segments);
     setInterimText('');
@@ -756,6 +1044,38 @@ export const App: React.FC = () => {
 
   const hasContent = segments.length > 0 || Boolean(summaryMarkdown);
   const isRecordingActive = phase === 'CONNECTING' || phase === 'RECORDING';
+
+  const renderLiveTelemetryChip = () => {
+    if (statusNotice) {
+      return <span className="telemetry-chip is-working">{statusNotice}</span>;
+    }
+    if (sessionMode === 'eco') {
+      return (
+        <span className="telemetry-chip is-eco">
+          <Leaf size={12} />
+          {isVadSpeaking
+            ? '省額度・收音中'
+            : pendingEcoUtterances > 0
+            ? 'Flash-Lite 轉譯中'
+            : vadSavedPercent > 0
+            ? `省額度・省流 ${vadSavedPercent}%`
+            : '省額度・靜音待命'}
+        </span>
+      );
+    }
+    if (phase === 'CONNECTING') {
+      return <span className="telemetry-chip is-live">連線握手中</span>;
+    }
+    if (settings.vadEnabled && !isVadSpeaking) {
+      return (
+        <span className="telemetry-chip is-eco">
+          <ShieldCheck size={12} />
+          {vadSavedPercent > 0 ? `VAD 省流 ${vadSavedPercent}%` : 'VAD 靜音省流'}
+        </span>
+      );
+    }
+    return <span className="telemetry-chip is-live">LIVE 串流中</span>;
+  };
 
   return (
     <div className="app-shell">
@@ -842,18 +1162,21 @@ export const App: React.FC = () => {
                 (latencyMetrics.stopToTranscriptMs ?? 0) / 1000
               ).toFixed(2)}s / 總結與翻譯全部完成 ${(
                 latencyMetrics.stopToCompleteMs / 1000
-              ).toFixed(2)}s`}
+              ).toFixed(2)}s${
+                latencyMetrics.vadSavedPercent
+                  ? ` / 本地 VAD 節省 ${latencyMetrics.vadSavedPercent}% 音訊`
+                  : ''
+              }`}
             >
               <Zap size={12} />
               {(latencyMetrics.stopToCompleteMs / 1000).toFixed(2)}s 完成
+              {latencyMetrics.vadSavedPercent !== undefined &&
+                latencyMetrics.vadSavedPercent > 0 &&
+                ` · 省流 ${latencyMetrics.vadSavedPercent}%`}
             </span>
           )}
 
-          {isRecordingActive && (
-            <span className="telemetry-chip is-live">
-              {statusNotice || (phase === 'CONNECTING' ? '連線握手中' : 'LIVE 串流中')}
-            </span>
-          )}
+          {isRecordingActive && renderLiveTelemetryChip()}
         </nav>
       )}
 
@@ -888,16 +1211,26 @@ export const App: React.FC = () => {
         {phase === 'IDLE' && !hasContent ? (
           <div className="empty-stage">
             <div className="empty-icon-ring">
-              <Mic size={26} />
+              {settings.transcriptionMode === 'eco' ? (
+                <Leaf size={26} style={{ color: 'var(--signal-fast)' }} />
+              ) : (
+                <Mic size={26} />
+              )}
             </div>
             <h2 className="empty-headline">邊錄邊轉・停止 5 秒內極速總結</h2>
             <p className="empty-desc">
-              直連 Gemini 3.5 Transcribe Live 與 Flash-Lite，說話同時產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。
+              {settings.transcriptionMode === 'eco'
+                ? '目前為「超省額度模式」：本地 VAD 偵測停頓斷句並跳過靜音，由 Flash-Lite 一次完成逐字稿與繁中翻譯（省 ~80% 額度），停止後由 Gemini 4 Hydrogen 串流重點摘要。'
+                : '直連 Gemini 3.5 Transcribe Live 與本地 VAD 靜音省流引擎，邊講邊產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。'}
             </p>
             <div className="spec-row">
-              <span className="spec-tag">16kHz PCM 直連串流</span>
+              <span className="spec-tag">
+                {settings.transcriptionMode === 'eco'
+                  ? '🌱 Flash-Lite 合併轉譯 (省 ~80%)'
+                  : '⚡ Live 逐字串流'}
+              </span>
+              <span className="spec-tag">🛡️ 本地 VAD 靜音省流</span>
               <span className="spec-tag">同步繁體中文對照</span>
-              <span className="spec-tag">純文字本機省空間</span>
             </div>
             <button
               id="btn-run-demo"
@@ -906,7 +1239,7 @@ export const App: React.FC = () => {
               onClick={handleRunInteractiveDemo}
             >
               <Play size={13} fill="currentColor" />
-              免麥克風・3 秒預覽極速串流體驗
+              免麥克風・3 秒預覽{settings.transcriptionMode === 'eco' ? '超省額度' : '極速串流'}體驗
             </button>
           </div>
         ) : activeTab === 'transcript' ? (
@@ -915,6 +1248,10 @@ export const App: React.FC = () => {
             interimText={interimText}
             phase={phase}
             targetLanguage={settings.targetLanguage}
+            transcriptionMode={sessionMode}
+            vadEnabled={settings.vadEnabled}
+            isVadSpeaking={isVadSpeaking}
+            pendingEcoUtterances={pendingEcoUtterances}
             viewMode={viewMode}
             onChangeViewMode={setViewMode}
             onRetryTranslation={handleRetryTranslation}
@@ -955,10 +1292,36 @@ export const App: React.FC = () => {
         isWakeLockActive={isWakeLockActive}
         hasContent={hasContent}
         inputLanguage={settings.inputLanguage}
+        transcriptionMode={settings.transcriptionMode}
+        vadEnabled={settings.vadEnabled}
+        isVadSpeaking={isVadSpeaking}
+        vadSavedPercent={vadSavedPercent}
         onChangeInputLanguage={(nextMode: InputLanguageMode) => {
           const updated: AppSettings = { ...settings, inputLanguage: nextMode };
           setSettings(updated);
           saveAppSettings(updated);
+        }}
+        onChangeTranscriptionMode={(nextMode: TranscriptionMode) => {
+          const updated: AppSettings = { ...settings, transcriptionMode: nextMode };
+          setSettings(updated);
+          saveAppSettings(updated);
+          if (phase === 'IDLE' && !hasContent) {
+            setSessionMode(nextMode);
+          }
+          showToast(
+            nextMode === 'eco'
+              ? '已切換至「超省額度模式」（省 ~80% Token）'
+              : '已切換至「極速逐字模式」'
+          );
+        }}
+        onToggleVadEnabled={() => {
+          const nextVad = !settings.vadEnabled;
+          const updated: AppSettings = { ...settings, vadEnabled: nextVad };
+          setSettings(updated);
+          saveAppSettings(updated);
+          showToast(
+            nextVad ? '已開啟本地 VAD 靜音自動省流' : '已關閉 VAD（持續傳送完整音訊）'
+          );
         }}
         onStartRecording={handleStartRecording}
         onStopRecording={handleStopRecording}
@@ -984,6 +1347,7 @@ export const App: React.FC = () => {
             saveAppSettings(next);
             if (phase === 'IDLE' && !hasContent) {
               setSummaryTemplate(next.defaultTemplate);
+              setSessionMode(next.transcriptionMode);
             }
             setErrorBanner('');
             showToast('設定已儲存於本機');
