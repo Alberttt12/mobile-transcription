@@ -28,7 +28,7 @@ export function buildMarkdownReport(record: RecordingSessionRecord): string {
 
   if (record.latencyMetrics?.stopToCompleteMs !== undefined) {
     lines.push(
-      `- 極速輸出耗時：${(record.latencyMetrics.stopToCompleteMs / 1000).toFixed(2)} 秒`
+      `- 極速輸出耗時：${(record.latencyMetrics.stopToCompleteMs / 1000).toFixed(1)} 秒`
     );
   }
 

@@ -5,27 +5,10 @@ interface MarkdownBlockProps {
 }
 
 function renderInlineFormatting(line: string): React.ReactNode[] {
-  const parts = line.split(/(\*\*[^*]+\*\*|\[\d{2}:\d{2}(?::\d{2})?\])/g);
+  const parts = line.split(/(\*\*[^*]+\*\*)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
-    if (/^\[\d{2}:\d{2}(?::\d{2})?\]$/.test(part)) {
-      return (
-        <code
-          key={idx}
-          style={{
-            fontFamily: 'var(--font-mono)',
-            fontSize: '0.78em',
-            backgroundColor: 'var(--bg-base)',
-            padding: '0.1rem 0.35rem',
-            borderRadius: '5px',
-            color: 'var(--ink-secondary)',
-          }}
-        >
-          {part}
-        </code>
-      );
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });

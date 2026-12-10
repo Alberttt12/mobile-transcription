@@ -56,13 +56,10 @@ export async function clearAllSessionRecords(): Promise<void> {
   await db.clear(STORE_SESSIONS);
 }
 
-const LECTURE_DEFAULT_MIGRATED_KEY = 'flashnote_default_lecture_migrated_v2';
-
 export const DEFAULT_SETTINGS: AppSettings = {
   apiKey: '',
   inputLanguage: 'en-US',
   targetLanguage: '繁體中文',
-  defaultTemplate: 'lecture',
   customVocabulary: '',
   transcriptionMode: 'live',
   vadEnabled: true,
@@ -72,11 +69,9 @@ export function loadAppSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) {
-      localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
       return { ...DEFAULT_SETTINGS };
     }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const alreadyMigrated = localStorage.getItem(LECTURE_DEFAULT_MIGRATED_KEY) === '1';
     const validInputLang =
       parsed.inputLanguage === 'en-US' ||
       parsed.inputLanguage === 'de-DE' ||
@@ -86,29 +81,20 @@ export function loadAppSettings(): AppSettings {
         : 'en-US';
     const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
 
-    const nextSettings: AppSettings = {
+    return {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
       inputLanguage: validInputLang,
       targetLanguage: parsed.targetLanguage ?? '繁體中文',
-      defaultTemplate: alreadyMigrated
-        ? parsed.defaultTemplate ?? 'lecture'
-        : 'lecture',
       customVocabulary:
         typeof parsed.customVocabulary === 'string' ? parsed.customVocabulary : '',
       transcriptionMode: validMode,
       vadEnabled: typeof parsed.vadEnabled === 'boolean' ? parsed.vadEnabled : true,
     };
-    if (!alreadyMigrated) {
-      localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nextSettings));
-    }
-    return nextSettings;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
 }
 
 export function saveAppSettings(settings: AppSettings): void {
-  localStorage.setItem(LECTURE_DEFAULT_MIGRATED_KEY, '1');
   localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
 }

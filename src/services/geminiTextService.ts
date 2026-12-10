@@ -2,7 +2,6 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   ChatMessage,
   InputLanguageMode,
-  SummaryTemplate,
   TargetLanguage,
   TranscriptSegment,
 } from '../types/recording';
@@ -330,31 +329,13 @@ export class ParallelTranslationQueue {
   }
 }
 
-const TEMPLATE_PROMPTS: Record<SummaryTemplate, string> = {
-  lecture: `請以「台灣繁體中文」輸出極精煉、好讀的演講／課堂重點摘要，嚴格使用以下三個 Markdown 標題，且所有內容皆以條列式（- ）呈現：
+export const SUMMARY_PROMPT = `請以「台灣繁體中文」輸出極精煉、好讀的錄音重點總結，嚴格使用以下三個 Markdown 標題，且所有內容皆以條列式（- ）呈現（請勿標註任何時間戳記）：
 ### 💡 主要重點
-（以精煉條列式列出本段演講／課程最核心的 3～5 個主要重點結論）
-### 📌 關鍵觀點與知識脈絡
-（條列核心論點、邏輯推演與案例細節，必要時標註 [MM:SS]）
-### 🔍 重要專有名詞與數據
-（條列提到的關鍵術語、指標或補充概念；若無特定數據則條列關鍵概念解釋）`,
-
-  meeting: `請以「台灣繁體中文」輸出極精煉、好讀的會議與討論結構化摘要，嚴格使用以下三個 Markdown 標題，且所有內容皆以條列式（- ）呈現（若無待辦事項，第三項寫「- 無明確待辦事項」）：
-### 💡 主要重點
-（以精煉條列式列出本次討論最核心的 3～5 個主要重點與結論）
-### 📌 討論細節與決策脈絡
-（條列關鍵討論內容與數字細節，必要時標註 [MM:SS]）
-### ✅ 待辦與後續行動 (Action Items)
-（條列具體下一步或負責人）`,
-
-  memo: `請以「台灣繁體中文」將這段口述筆記整理為結構清晰的行動靈感卡片，嚴格使用以下三個 Markdown 標題，且所有內容皆以條列式（- ）呈現：
-### 💡 主要重點
-（以精煉條列式列出這段口述最核心的主要重點）
-### 📌 脈絡與細節整理
-（去蕪存菁條列口述的延伸細節）
-### ✅ 下一步行動
-（若無具體行動則寫「- 僅紀錄備查」）`,
-};
+（以精煉條列式列出這段錄音最核心的 3～5 個主要重點與結論）
+### 📌 細節整理
+（去蕪存菁條列關鍵脈絡、討論內容、論點或重要細節）
+### 🔍 專有名詞
+（條列提到的專有名詞、專業術語或關鍵概念解釋；若無特定專有名詞則寫「- 無特定專有名詞」）`;
 
 /**
  * Streams structured summary immediately upon pressing Stop using gemini-4-hydrogen (LOW thinking).
@@ -362,11 +343,10 @@ const TEMPLATE_PROMPTS: Record<SummaryTemplate, string> = {
 export async function streamStructuredSummary(params: {
   apiKey: string;
   segments: TranscriptSegment[];
-  template: SummaryTemplate;
   onChunk: (accumulatedMarkdown: string) => void;
   clientFactory?: GenAIClientFactory;
 }): Promise<string> {
-  const { apiKey, segments, template, onChunk, clientFactory = createClient } = params;
+  const { apiKey, segments, onChunk, clientFactory = createClient } = params;
   if (segments.length === 0) {
     const emptyMsg = '### 💡 主要重點\n- 未偵測到語音內容，請確認麥克風音量後重試。';
     onChunk(emptyMsg);
@@ -374,13 +354,11 @@ export async function streamStructuredSummary(params: {
   }
 
   const ai = clientFactory(apiKey);
-  const transcriptBody = segments
-    .map((s) => `[${s.formattedTime}] ${s.verbatimText}`)
-    .join('\n');
+  const transcriptBody = segments.map((s) => s.verbatimText).join('\n');
 
   const stream = await ai.models.generateContentStream({
     model: SUMMARY_AND_QA_MODEL,
-    contents: `${TEMPLATE_PROMPTS[template]}\n\n---\n錄音逐字稿原文：\n${transcriptBody}`,
+    contents: `${SUMMARY_PROMPT}\n\n---\n錄音逐字稿原文：\n${transcriptBody}`,
     config: {
       thinkingConfig: {
         thinkingLevel: ThinkingLevel.LOW,
@@ -401,7 +379,7 @@ export async function streamStructuredSummary(params: {
 }
 
 /**
- * Streams multi-turn AI follow-up answers grounded on the timestamped recording transcript
+ * Streams multi-turn AI follow-up answers grounded on the recording transcript
  * using gemini-4-hydrogen (LOW thinking).
  */
 export async function streamFollowUpAnswer(params: {
@@ -427,7 +405,7 @@ export async function streamFollowUpAnswer(params: {
   const transcriptText = segments
     .map(
       (s) =>
-        `[${s.formattedTime}] 原文: ${s.verbatimText}${
+        `原文: ${s.verbatimText}${
           s.translatedText ? ` | 譯文: ${s.translatedText}` : ''
         }`
     )
@@ -443,9 +421,8 @@ export async function streamFollowUpAnswer(params: {
 
   const prompt = `你是一位精準快速的錄音內容分析助手。請根據下方提供的「錄音逐字稿」與「摘要」回答使用者的追問。
 規則：
-1. 請以台灣繁體中文簡潔回答，直擊重點。
-2. 若引用錄音中的具體細節或數字，請標註對應的時間戳記（例如 [01:25]）。
-3. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。
+1. 請以台灣繁體中文簡潔回答，直擊重點，請勿標註時間戳記。
+2. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。
 
 ---
 錄音摘要：

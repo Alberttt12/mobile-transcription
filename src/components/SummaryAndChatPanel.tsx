@@ -1,36 +1,20 @@
 import React, { useState } from 'react';
-import { Copy, MessageSquareText, Send } from 'lucide-react';
-import type { ChatMessage, SummaryTemplate } from '../types/recording';
+import { Copy, MessageSquareText, Send, Sparkles } from 'lucide-react';
+import type { ChatMessage } from '../types/recording';
 import { MarkdownBlock } from './MarkdownBlock';
 
 interface SummaryAndChatPanelProps {
   summaryMarkdown: string;
   isSummarizing: boolean;
-  template: SummaryTemplate;
-  onChangeTemplate: (tpl: SummaryTemplate) => void;
   onCopySummary: () => void;
   chatMessages: ChatMessage[];
   isAskingQuestion: boolean;
   onAskQuestion: (question: string) => void;
 }
 
-const TEMPLATES: Array<{ id: SummaryTemplate; label: string }> = [
-  { id: 'lecture', label: '演講與課程' },
-  { id: 'meeting', label: '會議與討論' },
-  { id: 'memo', label: '隨手靈感' },
-];
-
-const QUICK_QUESTIONS = [
-  '列出所有提到的數字、日期與關鍵時間點',
-  '整理成 3 行可直接傳到 LINE 群組的結論',
-  '這段錄音有哪些尚未解決的問題或風險？',
-];
-
 export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
   summaryMarkdown,
   isSummarizing,
-  template,
-  onChangeTemplate,
   onCopySummary,
   chatMessages,
   isAskingQuestion,
@@ -49,19 +33,9 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
   return (
     <section className="summary-panel" aria-label="AI 總結與追問">
       <div className="template-bar">
-        <div className="template-pills" role="group" aria-label="總結模板切換">
-          {TEMPLATES.map((tpl) => (
-            <button
-              key={tpl.id}
-              id={`btn-template-${tpl.id}`}
-              type="button"
-              disabled={isSummarizing}
-              className={`template-pill ${template === tpl.id ? 'is-active' : ''}`}
-              onClick={() => onChangeTemplate(tpl.id)}
-            >
-              {tpl.label}
-            </button>
-          ))}
+        <div className="qa-header">
+          <Sparkles size={14} />
+          <span>AI 重點總結</span>
         </div>
 
         {summaryMarkdown && (
@@ -94,21 +68,6 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
         <div className="qa-header">
           <MessageSquareText size={14} />
           <span>向這段錄音追問細節</span>
-        </div>
-
-        <div className="quick-prompts">
-          {QUICK_QUESTIONS.map((q, idx) => (
-            <button
-              key={idx}
-              id={`btn-quick-q-${idx}`}
-              type="button"
-              disabled={isAskingQuestion || isSummarizing}
-              className="quick-prompt-chip"
-              onClick={() => onAskQuestion(q)}
-            >
-              {q}
-            </button>
-          ))}
         </div>
 
         {chatMessages.length > 0 && (

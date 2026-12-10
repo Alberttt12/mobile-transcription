@@ -18,6 +18,7 @@ import {
   streamFollowUpAnswer,
   streamStructuredSummary,
   SUMMARY_AND_QA_MODEL,
+  SUMMARY_PROMPT,
   transcribeAndTranslateWavEco,
   translateUtteranceFast,
 } from '../services/geminiTextService';
@@ -293,7 +294,6 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
       createdAt: 1700000001000,
       durationMs: 125_000,
       targetLanguage: '繁體中文',
-      summaryTemplate: 'meeting',
       segments: [
         {
           id: 's1',
@@ -307,7 +307,7 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
       summaryMarkdown: '### 💡 主要重點\n- 下週二發佈 v2 版本。',
       chatMessages: [
         { id: 'c1', role: 'user', content: '什麼時候發佈？', createdAt: 1700000002000 },
-        { id: 'c2', role: 'assistant', content: '下週二 [00:02]。', createdAt: 1700000003000 },
+        { id: 'c2', role: 'assistant', content: '下週二。', createdAt: 1700000003000 },
       ],
       latencyMetrics: {
         stopToTranscriptMs: 210,
@@ -330,10 +330,10 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
 
     const md = buildMarkdownReport(rec1);
     expect(md).toContain('# 產品週會重點');
-    expect(md).toContain('極速輸出耗時：1.64 秒');
+    expect(md).toContain('極速輸出耗時：1.6 秒');
     expect(md).toContain('**[00:02]** We will ship v2 next Tuesday.');
     expect(md).toContain('> 我們將在下週二發佈 v2 版本。');
-    expect(md).toContain('**Gemini**：下週二 [00:02]。');
+    expect(md).toContain('**Gemini**：下週二。');
 
     await deleteSessionRecord('rec-2');
     const afterDelete = await listSessionRecords();
@@ -341,7 +341,12 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
     expect(afterDelete[0].id).toBe('rec-1');
   });
 
-  it('defaults summary template to lecture (演講與課程) and migrates pre-existing v1 settings while preserving apiKey', () => {
+  it('uses unified summary prompt headings without [MM:SS] and migrates legacy settings while preserving apiKey', () => {
+    expect(SUMMARY_PROMPT).toContain('### 💡 主要重點');
+    expect(SUMMARY_PROMPT).toContain('### 📌 細節整理');
+    expect(SUMMARY_PROMPT).toContain('### 🔍 專有名詞');
+    expect(SUMMARY_PROMPT).not.toContain('[MM:SS]');
+
     localStorage.clear();
     localStorage.setItem(
       'flashnote_app_settings_v1',
@@ -355,10 +360,10 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
 
     const migrated = loadAppSettings();
     expect(migrated.apiKey).toBe('AIzaTestKey123');
-    expect(migrated.defaultTemplate).toBe('lecture');
     expect(migrated.inputLanguage).toBe('en-US');
     expect(migrated.transcriptionMode).toBe('live');
     expect(migrated.vadEnabled).toBe(true);
+    expect(migrated.customVocabulary).toBe('Gemini');
   });
 
   it('resolves English and German BCP-47 languageCodes and passes them into GeminiLiveTranscriber setup', async () => {
@@ -464,7 +469,6 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summa
           translationStatus: 'done',
         },
       ],
-      template: 'lecture',
       onChunk: (partial) => summaryChunks.push(partial),
       clientFactory: () => mockClient,
     });

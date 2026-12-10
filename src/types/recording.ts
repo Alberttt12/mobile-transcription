@@ -7,8 +7,6 @@ export type RecorderPhase =
 
 export type TranscriptViewMode = 'bilingual' | 'translation' | 'verbatim';
 
-export type SummaryTemplate = 'meeting' | 'lecture' | 'memo';
-
 export type TargetLanguage = '繁體中文' | 'English' | '日本語' | '한국어';
 
 export type InputLanguageMode = 'en-US' | 'de-DE' | 'en-de' | 'auto';
@@ -46,7 +44,6 @@ export interface RecordingSessionRecord {
   inputLanguage?: InputLanguageMode;
   transcriptionMode?: TranscriptionMode;
   targetLanguage: TargetLanguage;
-  summaryTemplate: SummaryTemplate;
   segments: TranscriptSegment[];
   summaryMarkdown: string;
   chatMessages: ChatMessage[];
@@ -57,7 +54,6 @@ export interface AppSettings {
   apiKey: string;
   inputLanguage: InputLanguageMode;
   targetLanguage: TargetLanguage;
-  defaultTemplate: SummaryTemplate;
   customVocabulary: string; // comma-separated domain terms
   transcriptionMode: TranscriptionMode;
   vadEnabled: boolean;

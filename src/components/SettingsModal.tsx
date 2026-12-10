@@ -12,7 +12,6 @@ import {
 import type {
   AppSettings,
   InputLanguageMode,
-  SummaryTemplate,
   TargetLanguage,
   TranscriptionMode,
 } from '../types/recording';
@@ -272,27 +271,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <option value="English">English</option>
             <option value="日本語">日本語</option>
             <option value="한국어">한국어</option>
-          </select>
-        </div>
-
-        <div className="field-group">
-          <label className="field-label" htmlFor="select-default-template">
-            預設總結風格模板
-          </label>
-          <select
-            id="select-default-template"
-            className="select-input"
-            value={draft.defaultTemplate}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                defaultTemplate: e.target.value as SummaryTemplate,
-              })
-            }
-          >
-            <option value="lecture">演講與課程（預設・條列主要重點 + 觀點脈絡 + 專有名詞數據）</option>
-            <option value="meeting">會議與討論（條列主要重點 + 決策細節 + 待辦 Action Items）</option>
-            <option value="memo">隨手靈感筆記（條列主要重點 + 脈絡整理 + 下一步）</option>
           </select>
         </div>
 

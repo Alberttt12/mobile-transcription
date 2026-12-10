@@ -506,29 +506,6 @@ button:disabled {
   flex-wrap: wrap;
 }
 
-.template-pills {
-  display: flex;
-  gap: 0.375rem;
-  flex-wrap: wrap;
-}
-
-.template-pill {
-  padding: 0.32rem 0.68rem;
-  border-radius: var(--radius-pill);
-  font-size: 0.78rem;
-  font-weight: 500;
-  background-color: var(--bg-surface);
-  border: 1px solid var(--hairline);
-  color: var(--ink-secondary);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.template-pill.is-active {
-  background-color: var(--ink-primary);
-  color: var(--bg-base);
-  border-color: var(--ink-primary);
-}
-
 .summary-card {
   background-color: var(--bg-surface);
   border: 1px solid var(--hairline);
@@ -592,34 +569,6 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-}
-
-.quick-prompts {
-  display: flex;
-  gap: 0.375rem;
-  overflow-x: auto;
-  padding-bottom: 0.15rem;
-  scrollbar-width: none;
-}
-
-.quick-prompts::-webkit-scrollbar {
-  display: none;
-}
-
-.quick-prompt-chip {
-  padding: 0.32rem 0.68rem;
-  border-radius: var(--radius-pill);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--hairline);
-  font-size: 0.77rem;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.quick-prompt-chip:hover:not(:disabled) {
-  background-color: var(--bg-elevated);
-  color: var(--ink-primary);
 }
 
 .chat-thread {

@@ -36,7 +36,6 @@ import {
   type LatencyMetrics,
   type RecorderPhase,
   type RecordingSessionRecord,
-  type SummaryTemplate,
   type TranscriptionMode,
   type TranscriptSegment,
   type TranscriptViewMode,
@@ -90,9 +89,6 @@ export const App: React.FC = () => {
   );
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [interimText, setInterimText] = useState<string>('');
-  const [summaryTemplate, setSummaryTemplate] = useState<SummaryTemplate>(
-    () => loadAppSettings().defaultTemplate
-  );
   const [summaryMarkdown, setSummaryMarkdown] = useState<string>('');
   const [isSummarizing, setIsSummarizing] = useState<boolean>(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -205,7 +201,6 @@ export const App: React.FC = () => {
         inputLanguage: settingsRef.current.inputLanguage,
         transcriptionMode: overrides?.transcriptionMode ?? sessionMode,
         targetLanguage: settingsRef.current.targetLanguage,
-        summaryTemplate: overrides?.summaryTemplate ?? summaryTemplate,
         segments: currentSegments,
         summaryMarkdown: currentSummary,
         chatMessages: overrides?.chatMessages ?? chatMessages,
@@ -224,7 +219,6 @@ export const App: React.FC = () => {
       sessionId,
       sessionMode,
       summaryMarkdown,
-      summaryTemplate,
     ]
   );
 
@@ -341,7 +335,6 @@ export const App: React.FC = () => {
     setLatencyMetrics(undefined);
     setErrorBanner('');
     setStatusNotice('');
-    setSummaryTemplate(settingsRef.current.defaultTemplate);
     setActiveTab('transcript');
     setPhase('IDLE');
   }, [clearDemoTimers]);
@@ -533,22 +526,22 @@ export const App: React.FC = () => {
 - **超省額度模式**結合「本地 VAD 停頓斷句」與 **Gemini 3.5 Flash-Lite** 單次合併轉譯，省下約 **80% API 額度**。
 - 每月 **$10 USD** 預算即可錄製長達 **75 ～ 100 小時**的課程、演講與會議。
 
-### 📌 關鍵觀點與知識脈絡
-- **[00:01]** 靜音與停頓期間完全不送出任何封包（0 Token 消耗），並內建 **400ms 預緩衝**確保開口首字不漏聽。
-- **[00:03]** 每講完一句話約 1 秒內即同步貼出「原音逐字稿 ＋ 台灣繁體中文譯文」，按下停止同樣於 **2 秒內**產出重點摘要。
+### 📌 細節整理
+- 靜音與停頓期間完全不送出任何封包（0 Token 消耗），並內建 **400ms 預緩衝**確保開口首字不漏聽。
+- 每講完一句話約 1 秒內即同步貼出「原音逐字稿 ＋ 台灣繁體中文譯文」，按下停止同樣於 **2 秒內**產出重點摘要。
 
-### 🔍 重要專有名詞與數據
+### 🔍 專有名詞
 - **Flash-Lite 音訊單價**：僅 $0.30 / 百萬 Tokens（較專用串流模型便宜逾 10 倍）。
 - **省流效率**：本次示範自動過濾了 **42%** 的靜音空檔。`
           : `### 💡 主要重點
 - 行動端錄音架構採用 **Gemini 3.5 Transcribe Live** 即時串流搭配**本地 VAD 靜音過濾**，停止後 **2 秒內**完成全套輸出。
 - 透過「邊錄邊逐句翻譯」與靜音自動暫停封包機制，兼顧 0.2 秒逐字跳動體驗與省流效益。
 
-### 📌 關鍵觀點與知識脈絡
-- **[00:01]** 本地 VAD 內建 **400ms 前置緩衝**，有人說話時逐字串流，安靜滿 800ms 自動暫停傳送音訊封包。
-- **[00:03]** 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步整理為繁體中文，兼顧原音忠實度與閱讀流暢度。
+### 📌 細節整理
+- 本地 VAD 內建 **400ms 前置緩衝**，有人說話時逐字串流，安靜滿 800ms 自動暫停傳送音訊封包。
+- 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步整理為繁體中文，兼顧原音忠實度與閱讀流暢度。
 
-### 🔍 重要專有名詞與數據
+### 🔍 專有名詞
 - **16kHz 16-bit PCM**：Gemini Live API 最佳低延遲串流音訊規格。
 - **VAD 靜音節省**：自動省下課堂與會議中 **25% ～ 45%** 的無效空錄 Token。`;
 
@@ -671,7 +664,6 @@ export const App: React.FC = () => {
       }
 
       const stopToTranscriptMs = Math.round(performance.now() - tStop);
-      const currentTemplate = summaryTemplate;
 
       let finalSummary = '';
       await Promise.all([
@@ -679,7 +671,6 @@ export const App: React.FC = () => {
         streamStructuredSummary({
           apiKey,
           segments: segmentsRef.current,
-          template: currentTemplate,
           onChunk: (partial) => {
             setSummaryMarkdown(partial);
           },
@@ -723,7 +714,6 @@ export const App: React.FC = () => {
     enqueueSegmentTranslation,
     isDemoSession,
     persistCurrentRecord,
-    summaryTemplate,
   ]);
 
   const handleRunInteractiveDemo = useCallback(() => {
@@ -870,55 +860,6 @@ export const App: React.FC = () => {
     [enqueueSegmentTranslation]
   );
 
-  const handleChangeTemplate = useCallback(
-    async (nextTemplate: SummaryTemplate) => {
-      setSummaryTemplate(nextTemplate);
-      if (segmentsRef.current.length === 0 || phase !== 'COMPLETED') return;
-
-      if (isDemoSession && !settingsRef.current.apiKey.trim()) {
-        showToast(
-          `已切換至「${
-            nextTemplate === 'meeting'
-              ? '會議'
-              : nextTemplate === 'lecture'
-              ? '演講'
-              : '靈感'
-          }」模板`
-        );
-        return;
-      }
-
-      const apiKey = settingsRef.current.apiKey.trim();
-      if (!apiKey) {
-        setIsSettingsOpen(true);
-        return;
-      }
-
-      setIsSummarizing(true);
-      setSummaryMarkdown('');
-      try {
-        const nextSummary = await streamStructuredSummary({
-          apiKey,
-          segments: segmentsRef.current,
-          template: nextTemplate,
-          onChunk: (partial) => setSummaryMarkdown(partial),
-        });
-        setSummaryMarkdown(nextSummary);
-        await persistCurrentRecord({
-          summaryTemplate: nextTemplate,
-          summaryMarkdown: nextSummary,
-        });
-      } catch (err) {
-        setErrorBanner(
-          err instanceof Error ? err.message : '重新產出模板總結失敗。'
-        );
-      } finally {
-        setIsSummarizing(false);
-      }
-    },
-    [isDemoSession, persistCurrentRecord, phase, showToast]
-  );
-
   const handleAskQuestion = useCallback(
     async (question: string) => {
       const userMsg: ChatMessage = {
@@ -942,7 +883,7 @@ export const App: React.FC = () => {
       if (isDemoSession && !settingsRef.current.apiKey.trim()) {
         setTimeout(async () => {
           const demoReply =
-            '根據錄音 **[00:01]** 與 **[00:03]**，系統透過**本地 VAD 靜音過濾**消除空錄消耗，並支援切換「極速逐字」與「超省額度（省 ~80%）」雙模式，按下停止皆於 **5 秒內**完成總結。';
+            '根據錄音內容，系統透過**本地 VAD 靜音過濾**消除空錄消耗，並支援切換「極速逐字」與「超省額度（省 ~80%）」雙模式，按下停止皆於 **5 秒內**完成總結。';
           const finalChat = [
             ...chatMessages,
             userMsg,
@@ -1005,7 +946,6 @@ export const App: React.FC = () => {
       inputLanguage: settings.inputLanguage,
       transcriptionMode: sessionMode,
       targetLanguage: settings.targetLanguage,
-      summaryTemplate,
       segments: segmentsRef.current,
       summaryMarkdown,
       chatMessages,
@@ -1021,7 +961,6 @@ export const App: React.FC = () => {
     settings.inputLanguage,
     settings.targetLanguage,
     summaryMarkdown,
-    summaryTemplate,
   ]);
 
   const handleSelectHistoryRecord = useCallback((rec: RecordingSessionRecord) => {
@@ -1032,7 +971,6 @@ export const App: React.FC = () => {
     segmentsRef.current = rec.segments;
     setSegments(rec.segments);
     setInterimText('');
-    setSummaryTemplate(rec.summaryTemplate);
     setSummaryMarkdown(rec.summaryMarkdown);
     setChatMessages(rec.chatMessages);
     setElapsedMs(rec.durationMs);
@@ -1160,16 +1098,16 @@ export const App: React.FC = () => {
               className="telemetry-chip is-fast"
               title={`逐字稿定稿 ${(
                 (latencyMetrics.stopToTranscriptMs ?? 0) / 1000
-              ).toFixed(2)}s / 總結與翻譯全部完成 ${(
+              ).toFixed(1)}s / 總結與翻譯全部完成 ${(
                 latencyMetrics.stopToCompleteMs / 1000
-              ).toFixed(2)}s${
+              ).toFixed(1)}s${
                 latencyMetrics.vadSavedPercent
                   ? ` / 本地 VAD 節省 ${latencyMetrics.vadSavedPercent}% 音訊`
                   : ''
               }`}
             >
               <Zap size={12} />
-              {(latencyMetrics.stopToCompleteMs / 1000).toFixed(2)}s 完成
+              {(latencyMetrics.stopToCompleteMs / 1000).toFixed(1)}s 完成
               {latencyMetrics.vadSavedPercent !== undefined &&
                 latencyMetrics.vadSavedPercent > 0 &&
                 ` · 省流 ${latencyMetrics.vadSavedPercent}%`}
@@ -1272,8 +1210,6 @@ export const App: React.FC = () => {
           <SummaryAndChatPanel
             summaryMarkdown={summaryMarkdown}
             isSummarizing={isSummarizing}
-            template={summaryTemplate}
-            onChangeTemplate={handleChangeTemplate}
             onCopySummary={async () => {
               await copyTextToClipboard(summaryMarkdown);
               showToast('已複製重點總結');
@@ -1346,7 +1282,6 @@ export const App: React.FC = () => {
             setSettings(next);
             saveAppSettings(next);
             if (phase === 'IDLE' && !hasContent) {
-              setSummaryTemplate(next.defaultTemplate);
               setSessionMode(next.transcriptionMode);
             }
             setErrorBanner('');
