@@ -706,7 +706,7 @@ export class GeminiLiveTranscriber {
   }
 
   /**
-   * Called by client-side VAD when an utterance pause (500ms silence) is detected.
+   * Called by client-side VAD when an utterance pause (700ms silence) is detected.
    * Flushes server-side transcription immediately while keeping the Live WebSocket open
    * with zero audio token spend during the subsequent silent interval.
    */

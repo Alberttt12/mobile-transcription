@@ -23,6 +23,7 @@ import {
   SUMMARY_PROMPT,
   transcribeAndTranslateWavEco,
   translateUtteranceFast,
+  trimBoundaryOverlap,
 } from '../services/geminiTextService';
 import { GeminiLiveTranscriber } from '../services/liveTranscriber';
 import {
@@ -801,7 +802,8 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
       segmenter.processChunk({ pcm16: sampleChunk, rms: 0.22 }, i * 100);
     }
     expect(emitted).toHaveLength(1);
-    expect(emitted[0].durationMs).toBe(9500);
+    expect(emitted[0].durationMs).toBeLessThanOrEqual(9500);
+    expect(emitted[0].durationMs).toBeGreaterThanOrEqual(7000);
   });
 
   it('GeminiLiveTranscriber configures END_SENSITIVITY_HIGH (450ms) and triggers 5-8.5s cadence flush with zero-drop hold buffer', async () => {
@@ -889,5 +891,378 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     );
 
     transcriber.close();
+  });
+
+  it('EcoVadSegmenter preserves 300ms trailing pad and seeds pre-roll across pause cuts with zero gap', () => {
+    const emitted: Array<{
+      wavBase64: string;
+      startOffsetMs: number;
+      durationMs: number;
+      hasOverlapWithPrevious?: boolean;
+    }> = [];
+    const makeTaggedChunk = (tag: number) => new Int16Array(1600).fill(tag);
+    const decodeWavTags = (wavBase64: string): number[] => {
+      const raw = atob(wavBase64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const view = new DataView(bytes.buffer);
+      const tags: number[] = [];
+      for (let offset = 44; offset + 3199 < bytes.length; offset += 3200) {
+        tags.push(view.getInt16(offset, true));
+      }
+      return tags;
+    };
+
+    const segmenter = new EcoVadSegmenter({
+      onUtteranceWav: (u) => emitted.push(u),
+    });
+
+    // 6 silent pre-roll chunks (1..6), 4 spoken chunks (7..10), 8 pause chunks (11..18)
+    for (let i = 1; i <= 6; i++) {
+      segmenter.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    for (let i = 7; i <= 10; i++) {
+      segmenter.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.16 }, i * 100);
+    }
+    for (let i = 11; i <= 18; i++) {
+      segmenter.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    expect(emitted).toHaveLength(1);
+    expect(decodeWavTags(emitted[0].wavBase64)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    ]);
+    expect(emitted[0].startOffsetMs).toBe(0);
+    expect(emitted[0].durationMs).toBe(1300);
+
+    // Immediate next sentence starting at chunk 19 must include seeded pre-roll (14..18)
+    segmenter.processChunk({ pcm16: makeTaggedChunk(19), rms: 0.16 }, 1900);
+    segmenter.processChunk({ pcm16: makeTaggedChunk(20), rms: 0.16 }, 2000);
+    for (let i = 21; i <= 28; i++) {
+      segmenter.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+
+    expect(emitted).toHaveLength(2);
+    expect(decodeWavTags(emitted[1].wavBase64)).toEqual([
+      14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    ]);
+    expect(emitted[1].startOffsetMs).toBe(1300);
+  });
+
+  it('EcoVadSegmenter stays in speaking state across soft breath cuts so soft continuation words are not dropped', () => {
+    const makeTaggedChunk = (tag: number) => new Int16Array(1600).fill(tag);
+    const decodeWavTags = (wavBase64: string): number[] => {
+      const raw = atob(wavBase64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const view = new DataView(bytes.buffer);
+      const tags: number[] = [];
+      for (let offset = 44; offset + 3199 < bytes.length; offset += 3200) {
+        tags.push(view.getInt16(offset, true));
+      }
+      return tags;
+    };
+
+    // Case A: Soft continuation (rms = 0.018 in [sustainThreshold, onsetThreshold)) right after breath cut
+    const emittedA: Array<{ wavBase64: string; hasOverlapWithPrevious?: boolean }> = [];
+    const segA = new EcoVadSegmenter({
+      preRollChunks: 2,
+      pauseCutChunks: 8,
+      trailingPadChunks: 3,
+      softMaxChunks: 10,
+      hardMaxChunks: 20,
+      minSpeechActiveChunks: 2,
+      minOnsetRms: 0.024,
+      onUtteranceWav: (u) => emittedA.push(u),
+    });
+
+    for (let i = 1; i <= 8; i++) {
+      segA.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.2 }, i * 100);
+    }
+    for (let i = 9; i <= 11; i++) {
+      segA.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    expect(emittedA).toHaveLength(1);
+    expect(segA.getStats().isSpeaking).toBe(true);
+
+    // Immediate soft speech below onsetThreshold (0.024) but above sustainThreshold (0.014)
+    segA.processChunk({ pcm16: makeTaggedChunk(12), rms: 0.018 }, 1200);
+    segA.processChunk({ pcm16: makeTaggedChunk(13), rms: 0.018 }, 1300);
+    for (let i = 14; i <= 21; i++) {
+      segA.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    expect(emittedA).toHaveLength(2);
+    const secondTags = decodeWavTags(emittedA[1].wavBase64);
+    expect(secondTags).toContain(12);
+    expect(secondTags).toContain(13);
+
+    // Case B: Silence continues after breath cut -> emits 0 extra segments and exits to idle
+    const emittedB: Array<{ wavBase64: string }> = [];
+    const segB = new EcoVadSegmenter({
+      preRollChunks: 2,
+      pauseCutChunks: 8,
+      trailingPadChunks: 3,
+      softMaxChunks: 10,
+      hardMaxChunks: 20,
+      minSpeechActiveChunks: 2,
+      minOnsetRms: 0.024,
+      onUtteranceWav: (u) => emittedB.push(u),
+    });
+    for (let i = 1; i <= 8; i++) {
+      segB.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.2 }, i * 100);
+    }
+    for (let i = 9; i <= 16; i++) {
+      segB.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    expect(emittedB).toHaveLength(1);
+    expect(segB.getStats().isSpeaking).toBe(false);
+  });
+
+  it('EcoVadSegmenter hard ceiling splits at lowest-energy valley with overlap and retains short trailing speech', () => {
+    const emitted: Array<{
+      wavBase64: string;
+      startOffsetMs: number;
+      hasOverlapWithPrevious?: boolean;
+    }> = [];
+    const makeTaggedChunk = (tag: number) => new Int16Array(1600).fill(tag);
+    const decodeWavTags = (wavBase64: string): number[] => {
+      const raw = atob(wavBase64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const view = new DataView(bytes.buffer);
+      const tags: number[] = [];
+      for (let offset = 44; offset + 3199 < bytes.length; offset += 3200) {
+        tags.push(view.getInt16(offset, true));
+      }
+      return tags;
+    };
+
+    const segmenter = new EcoVadSegmenter({
+      preRollChunks: 2,
+      pauseCutChunks: 10,
+      softMaxChunks: 12,
+      hardMaxChunks: 20,
+      minSpeechActiveChunks: 2,
+      minOnsetRms: 0.024,
+      onUtteranceWav: (u) => emitted.push(u),
+    });
+
+    // 20 continuous active chunks with an energy dip (valley) at chunks 16 & 17 (0-based indices 15 & 16)
+    for (let i = 1; i <= 20; i++) {
+      const rms = i === 16 || i === 17 ? 0.025 : 0.25;
+      segmenter.processChunk({ pcm16: makeTaggedChunk(i), rms }, i * 100);
+    }
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].hasOverlapWithPrevious).toBeUndefined();
+    const firstTags = decodeWavTags(emitted[0].wavBase64);
+    expect(firstTags[firstTags.length - 1]).toBe(18);
+
+    // Only 1 additional spoken chunk after the hard cut must still emit on stop/pause because overlap active frames are recounted
+    segmenter.processChunk({ pcm16: makeTaggedChunk(21), rms: 0.22 }, 2100);
+    segmenter.flushRemaining();
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].hasOverlapWithPrevious).toBe(true);
+    const secondTags = decodeWavTags(emitted[1].wavBase64);
+    expect(secondTags.slice(0, 4)).toEqual([15, 16, 17, 18]);
+    expect(secondTags).toContain(21);
+  });
+
+  it('EcoVadSegmenter flushRemaining flushes soft-spoken final pre-roll frames while ignoring pure silence', () => {
+    const makeTaggedChunk = (tag: number) => new Int16Array(1600).fill(tag);
+
+    const silentEmitted: Array<{ wavBase64: string }> = [];
+    const silentSeg = new EcoVadSegmenter({
+      onUtteranceWav: (u) => silentEmitted.push(u),
+    });
+    for (let i = 1; i <= 5; i++) {
+      silentSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    silentSeg.flushRemaining();
+    expect(silentEmitted).toHaveLength(0);
+
+    const softEmitted: Array<{ wavBase64: string; startOffsetMs: number }> = [];
+    const softSeg = new EcoVadSegmenter({
+      onUtteranceWav: (u) => softEmitted.push(u),
+    });
+    for (let i = 1; i <= 3; i++) {
+      softSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
+    }
+    for (let i = 4; i <= 6; i++) {
+      softSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.018 }, i * 100);
+    }
+    expect(softSeg.getStats().isSpeaking).toBe(false);
+    softSeg.flushRemaining();
+    expect(softEmitted).toHaveLength(1);
+    expect(softEmitted[0].startOffsetMs).toBe(0);
+  });
+
+  it('LiveVadStreamGate seeds tail pre-roll (with rms) across onSilencePause for immediate resumption while dropping steady silence', () => {
+    const forwarded: Array<{ b64: string; rms: number }> = [];
+    let pauseCount = 0;
+
+    const gate = new LiveVadStreamGate({
+      preRollChunks: 4,
+      hangoverChunks: 5,
+      minOnsetRms: 0.024,
+      onForwardChunk: (b64, rms) => forwarded.push({ b64, rms }),
+      onSilencePause: () => {
+        pauseCount++;
+      },
+    });
+
+    gate.processChunk({ base64Pcm: 'v-1', rms: 0.18 });
+    for (let i = 1; i <= 5; i++) {
+      gate.processChunk({ base64Pcm: `h-${i}`, rms: 0.006 });
+    }
+    expect(pauseCount).toBe(1);
+    expect(forwarded).toEqual([
+      { b64: 'v-1', rms: 0.18 },
+      { b64: 'h-1', rms: 0.006 },
+      { b64: 'h-2', rms: 0.006 },
+      { b64: 'h-3', rms: 0.006 },
+      { b64: 'h-4', rms: 0.006 },
+      { b64: 'h-5', rms: 0.006 },
+    ]);
+
+    // Steady silence forwards 0 extra chunks
+    for (let i = 1; i <= 3; i++) {
+      gate.processChunk({ base64Pcm: `sil-${i}`, rms: 0.006 });
+    }
+    expect(forwarded).toHaveLength(6);
+
+    // Trigger another pause and immediately resume on the very next chunk
+    gate.processChunk({ base64Pcm: 'v-2', rms: 0.18 });
+    for (let i = 1; i <= 5; i++) {
+      gate.processChunk({ base64Pcm: `tail-${i}`, rms: 0.006 });
+    }
+    expect(pauseCount).toBe(2);
+    const beforeImmediateResume = forwarded.length;
+
+    gate.processChunk({ base64Pcm: 'v-3', rms: 0.19 });
+    expect(forwarded.slice(beforeImmediateResume)).toEqual([
+      { b64: 'tail-3', rms: 0.006 },
+      { b64: 'tail-4', rms: 0.006 },
+      { b64: 'tail-5', rms: 0.006 },
+      { b64: 'v-3', rms: 0.19 },
+    ]);
+  });
+
+  it('AdaptiveThresholdTracker keeps soft speech alive without inflating thresholds during quiet speech', () => {
+    const emitted: Array<{ wavBase64: string }> = [];
+    const chunk = new Int16Array(1600);
+    const segmenter = new EcoVadSegmenter({
+      pauseCutChunks: 5,
+      onUtteranceWav: (u) => emitted.push(u),
+    });
+
+    // 20 frames of soft murmur in [sustainThreshold, onsetThreshold)
+    for (let i = 1; i <= 20; i++) {
+      segmenter.processChunk({ pcm16: chunk, rms: 0.02 }, i * 100);
+    }
+
+    // Soft onset followed by quiet sustain frames (0.016 >= sustainThreshold)
+    for (let i = 21; i <= 23; i++) {
+      segmenter.processChunk({ pcm16: chunk, rms: 0.026 }, i * 100);
+    }
+    for (let i = 24; i <= 25; i++) {
+      segmenter.processChunk({ pcm16: chunk, rms: 0.016 }, i * 100);
+    }
+    expect(segmenter.getStats().isSpeaking).toBe(true);
+
+    for (let i = 26; i <= 30; i++) {
+      segmenter.processChunk({ pcm16: chunk, rms: 0.006 }, i * 100);
+    }
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('trimBoundaryOverlap handles English, German, CJK, single-char guards, duplicate stubs, and non-overlapping text', () => {
+    expect(
+      trimBoundaryOverlap(
+        'we should finish the release',
+        'The release is ready tomorrow.'
+      )
+    ).toBe('is ready tomorrow.');
+
+    expect(
+      trimBoundaryOverlap(
+        'die Straße wird noch größer',
+        'noch größer und schöner.'
+      )
+    ).toBe('und schöner.');
+
+    expect(trimBoundaryOverlap('this is a', 'a brand new test')).toBe(
+      'a brand new test'
+    );
+    expect(trimBoundaryOverlap('please check', 'Check the logs.')).toBe(
+      'the logs.'
+    );
+
+    expect(
+      trimBoundaryOverlap('我們今天要測試這個功能，', '這個功能非常重要。')
+    ).toBe('非常重要。');
+
+    expect(trimBoundaryOverlap('我買了', '了解這個需求')).toBe('了解這個需求');
+
+    expect(trimBoundaryOverlap('Hello world', 'hello, world.')).toBe('');
+    expect(trimBoundaryOverlap('大家早安', '早安')).toBe('');
+    expect(trimBoundaryOverlap('First sentence.', 'Second sentence.')).toBe(
+      'Second sentence.'
+    );
+  });
+
+  it('transcribeAndTranslateWavEco injects overlap guidance only when overlapFromPrevious and recentContext are both present', async () => {
+    const prompts: string[] = [];
+    const mockAi = {
+      models: {
+        generateContent: async (req: {
+          contents: Array<{ text?: string }>;
+        }) => {
+          prompts.push(req.contents[1]?.text ?? '');
+          return {
+            text: JSON.stringify({
+              verbatim: 'new words',
+              translation: '新詞彙',
+              language: 'en-US',
+            }),
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const wav = encodePcmChunksToWavBase64([new Int16Array(160)], 16000);
+
+    await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: wav,
+      targetLanguage: '繁體中文',
+      recentContext: ['prev line'],
+      overlapFromPrevious: true,
+      clientFactory: () => mockAi,
+    });
+
+    await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: wav,
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      overlapFromPrevious: true,
+      clientFactory: () => mockAi,
+    });
+
+    await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: wav,
+      targetLanguage: '繁體中文',
+      recentContext: ['prev line'],
+      overlapFromPrevious: false,
+      clientFactory: () => mockAi,
+    });
+
+    expect(prompts).toHaveLength(3);
+    expect(prompts[0]).toContain('0.4 秒與上一句尾端重疊');
+    expect(prompts[0]).not.toContain('切勿重複輸出前文');
+    expect(prompts[1]).not.toContain('0.4 秒與上一句尾端重疊');
+    expect(prompts[2]).not.toContain('0.4 秒與上一句尾端重疊');
   });
 });

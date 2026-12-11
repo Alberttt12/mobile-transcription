@@ -206,7 +206,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="vad-setting-copy">
               <span className="vad-setting-heading">
                 <ShieldCheck size={14} />
-                本地 VAD 靜音自動過濾（400ms 預緩衝防吃字）
+                本地 VAD 靜音自動過濾（600ms 預緩衝防吃字）
               </span>
               <span className="field-hint">
                 {isEco

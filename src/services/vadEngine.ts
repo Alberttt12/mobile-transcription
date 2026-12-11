@@ -10,38 +10,44 @@ export interface VadStats {
 
 class AdaptiveThresholdTracker {
   private readonly minOnsetRms: number;
-  private noiseFloorRms = 0.012;
+  private noiseFloorRms = 0.01;
 
-  constructor(minOnsetRms = 0.03) {
+  constructor(minOnsetRms = 0.024) {
     this.minOnsetRms = minOnsetRms;
   }
 
   get onsetThreshold(): number {
-    return Math.max(this.minOnsetRms, Math.min(0.085, this.noiseFloorRms * 2.35));
+    return Math.max(this.minOnsetRms, Math.min(0.068, this.noiseFloorRms * 2.15));
   }
 
   get sustainThreshold(): number {
-    return Math.max(0.021, this.onsetThreshold * 0.72);
+    return Math.max(0.014, this.onsetThreshold * 0.56);
   }
 
   updateAmbientFloor(rms: number): void {
-    if (rms < this.onsetThreshold) {
-      const updated = this.noiseFloorRms * 0.96 + rms * 0.04;
-      this.noiseFloorRms = Math.max(0.005, Math.min(0.032, updated));
+    if (rms < this.noiseFloorRms) {
+      const updated = this.noiseFloorRms * 0.88 + rms * 0.12;
+      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+    } else if (rms < this.sustainThreshold) {
+      const updated = this.noiseFloorRms * 0.98 + rms * 0.02;
+      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+    } else if (rms < this.onsetThreshold) {
+      const updated = this.noiseFloorRms * 0.992 + rms * 0.008;
+      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
     }
   }
 
   reset(): void {
-    this.noiseFloorRms = 0.012;
+    this.noiseFloorRms = 0.01;
   }
 }
 
 export interface LiveVadStreamGateOptions {
-  /** Number of 100ms chunks buffered prior to speech onset (default: 4 = 400ms) */
+  /** Number of 100ms chunks buffered prior to speech onset (default: 6 = 600ms) */
   preRollChunks?: number;
-  /** Number of consecutive 100ms silent chunks before pausing stream (default: 5 = 500ms) */
+  /** Number of consecutive 100ms silent chunks before pausing stream (default: 7 = 700ms) */
   hangoverChunks?: number;
-  /** Minimum RMS threshold to trigger speech onset (default: 0.03) */
+  /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
   minOnsetRms?: number;
   onForwardChunk: (base64Pcm: string, rms: number) => void;
   onSilencePause: () => void;
@@ -50,9 +56,9 @@ export interface LiveVadStreamGateOptions {
 
 /**
  * Client-side adaptive VAD gate for Gemini 3.5 Transcribe Live mode.
- * Preserves 100% character-by-character live streaming during speech (with 400ms pre-roll
+ * Preserves 100% character-by-character live streaming during speech (with 600ms pre-roll
  * so opening consonants are never clipped) while dropping silent intervals and proactively
- * flushing server VAD on 500ms pauses.
+ * flushing server VAD on 700ms pauses.
  */
 export class LiveVadStreamGate {
   private readonly preRollMax: number;
@@ -63,15 +69,16 @@ export class LiveVadStreamGate {
   private readonly onGateStateChange?: (isSpeaking: boolean, savedPercent: number) => void;
 
   private preRollBuffer: Array<{ base64Pcm: string; rms: number }> = [];
+  private recentHangoverBuffer: Array<{ base64Pcm: string; rms: number }> = [];
   private isSpeaking = false;
   private trailingSilenceChunks = 0;
   private totalChunks = 0;
   private forwardedChunks = 0;
 
   constructor(options: LiveVadStreamGateOptions) {
-    this.preRollMax = options.preRollChunks ?? 4;
-    this.hangoverMax = options.hangoverChunks ?? 5;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.03);
+    this.preRollMax = options.preRollChunks ?? 6;
+    this.hangoverMax = options.hangoverChunks ?? 7;
+    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
     this.onForwardChunk = options.onForwardChunk;
     this.onSilencePause = options.onSilencePause;
     this.onGateStateChange = options.onGateStateChange;
@@ -86,12 +93,26 @@ export class LiveVadStreamGate {
 
       if (chunk.rms >= this.tracker.sustainThreshold) {
         this.trailingSilenceChunks = 0;
+        this.recentHangoverBuffer = [];
       } else {
         this.trailingSilenceChunks++;
+        const maxHangoverCache = Math.max(3, this.preRollMax);
+        if (this.recentHangoverBuffer.length >= maxHangoverCache) {
+          this.recentHangoverBuffer.shift();
+        }
+        this.recentHangoverBuffer.push({ base64Pcm: chunk.base64Pcm, rms: chunk.rms });
+
         if (this.trailingSilenceChunks >= this.hangoverMax) {
           this.isSpeaking = false;
           this.trailingSilenceChunks = 0;
-          this.preRollBuffer = [];
+          const seedCount = Math.min(
+            this.preRollMax,
+            3,
+            Math.max(0, this.hangoverMax - 2)
+          );
+          this.preRollBuffer =
+            seedCount > 0 ? this.recentHangoverBuffer.slice(-seedCount) : [];
+          this.recentHangoverBuffer = [];
           this.onSilencePause();
           this.onGateStateChange?.(false, this.getSavedPercent());
         }
@@ -102,6 +123,7 @@ export class LiveVadStreamGate {
     if (chunk.rms >= this.tracker.onsetThreshold) {
       this.isSpeaking = true;
       this.trailingSilenceChunks = 0;
+      this.recentHangoverBuffer = [];
 
       while (this.preRollBuffer.length > 0) {
         const pre = this.preRollBuffer.shift();
@@ -147,6 +169,7 @@ export class LiveVadStreamGate {
 
   reset(): void {
     this.preRollBuffer = [];
+    this.recentHangoverBuffer = [];
     this.isSpeaking = false;
     this.trailingSilenceChunks = 0;
     this.totalChunks = 0;
@@ -159,33 +182,42 @@ export interface EcoUtteranceAudio {
   wavBase64: string;
   startOffsetMs: number;
   durationMs: number;
+  hasOverlapWithPrevious?: boolean;
 }
 
 export interface EcoVadSegmenterOptions {
-  /** Pre-roll chunks kept before speech onset (default: 4 = 400ms) */
+  /** Pre-roll chunks kept before speech onset (default: 6 = 600ms) */
   preRollChunks?: number;
-  /** Consecutive silent chunks to cut a finished sentence (default: 6 = 600ms) */
+  /** Consecutive silent chunks to cut a finished sentence (default: 8 = 800ms) */
   pauseCutChunks?: number;
-  /** Soft max chunks to cut at a 200ms micro-breath (default: 65 = 6.5s) */
+  /** Trailing silent/quiet chunks retained at end of cut utterance (default: 3 = 300ms) */
+  trailingPadChunks?: number;
+  /** Soft max chunks to cut at a micro-breath pause (default: 65 = 6.5s) */
   softMaxChunks?: number;
   /** Hard max chunks for non-stop speech without breath pauses (default: 95 = 9.5s) */
   hardMaxChunks?: number;
   /** Minimum active voice chunks required to emit an utterance (default: 2 = 200ms, filters isolated clicks) */
   minSpeechActiveChunks?: number;
-  /** Minimum RMS threshold to trigger speech onset (default: 0.03) */
+  /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
   minOnsetRms?: number;
   onUtteranceWav: (utterance: EcoUtteranceAudio) => void;
   onActivityChange?: (isSpeaking: boolean, savedPercent: number) => void;
 }
 
+interface BufferedPcmFrame {
+  pcm16: Int16Array;
+  rms: number;
+}
+
 /**
  * Local VAD sentence segmenter for Quota-Saver ("超省額度") mode.
- * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (600ms) or 6.5-9.5s breath boundaries
- * while discarding 100% of silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate reliably in a single call.
+ * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (800ms) or 6.5-9.5s breath/valley boundaries
+ * while discarding silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate reliably in a single call.
  */
 export class EcoVadSegmenter {
   private readonly preRollMax: number;
   private readonly pauseCutMax: number;
+  private readonly trailingPadMax: number;
   private readonly softMaxChunks: number;
   private readonly hardMaxChunks: number;
   private readonly minSpeechActiveChunks: number;
@@ -193,46 +225,62 @@ export class EcoVadSegmenter {
   private readonly onUtteranceWav: (utterance: EcoUtteranceAudio) => void;
   private readonly onActivityChange?: (isSpeaking: boolean, savedPercent: number) => void;
 
-  private preRollPcm: Int16Array[] = [];
-  private utteranceChunks: Int16Array[] = [];
+  private preRollFrames: BufferedPcmFrame[] = [];
+  private utteranceFrames: BufferedPcmFrame[] = [];
   private utteranceStartOffsetMs = 0;
   private isSpeaking = false;
+  private currentUtteranceHasOverlap = false;
+  private currentOverlapCount = 0;
+  private lastElapsedOffsetMs = 0;
   private speechActiveChunks = 0;
   private trailingSilenceChunks = 0;
   private totalChunks = 0;
   private emittedChunks = 0;
 
   constructor(options: EcoVadSegmenterOptions) {
-    this.preRollMax = options.preRollChunks ?? 4;
-    this.pauseCutMax = options.pauseCutChunks ?? 6;
+    this.preRollMax = options.preRollChunks ?? 6;
+    this.pauseCutMax = options.pauseCutChunks ?? 8;
+    this.trailingPadMax = options.trailingPadChunks ?? 3;
     this.softMaxChunks = options.softMaxChunks ?? 65;
     this.hardMaxChunks = options.hardMaxChunks ?? 95;
     this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 2;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.03);
+    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
     this.onUtteranceWav = options.onUtteranceWav;
     this.onActivityChange = options.onActivityChange;
   }
 
   processChunk(chunk: { pcm16: Int16Array; rms: number }, elapsedOffsetMs: number): void {
+    this.lastElapsedOffsetMs = elapsedOffsetMs;
     this.totalChunks++;
 
     if (!this.isSpeaking) {
       if (chunk.rms >= this.tracker.onsetThreshold) {
+        let preActive = 0;
+        for (const frame of this.preRollFrames) {
+          if (frame.rms >= this.tracker.sustainThreshold) {
+            preActive++;
+          }
+        }
         this.isSpeaking = true;
-        const preCount = this.preRollPcm.length;
+        const preCount = this.preRollFrames.length;
         this.utteranceStartOffsetMs = Math.max(0, elapsedOffsetMs - (preCount + 1) * 100);
-        this.utteranceChunks = [...this.preRollPcm, chunk.pcm16];
-        this.preRollPcm = [];
-        this.speechActiveChunks = 1;
+        this.utteranceFrames = [
+          ...this.preRollFrames,
+          { pcm16: chunk.pcm16, rms: chunk.rms },
+        ];
+        this.preRollFrames = [];
+        this.currentUtteranceHasOverlap = false;
+        this.currentOverlapCount = 0;
+        this.speechActiveChunks = 1 + preActive;
         this.trailingSilenceChunks = 0;
         this.onActivityChange?.(true, this.getSavedPercent());
       } else {
         this.tracker.updateAmbientFloor(chunk.rms);
         if (this.preRollMax > 0) {
-          if (this.preRollPcm.length >= this.preRollMax) {
-            this.preRollPcm.shift();
+          if (this.preRollFrames.length >= this.preRollMax) {
+            this.preRollFrames.shift();
           }
-          this.preRollPcm.push(chunk.pcm16);
+          this.preRollFrames.push({ pcm16: chunk.pcm16, rms: chunk.rms });
         }
         if (this.totalChunks % 8 === 0) {
           this.onActivityChange?.(false, this.getSavedPercent());
@@ -241,7 +289,7 @@ export class EcoVadSegmenter {
       return;
     }
 
-    this.utteranceChunks.push(chunk.pcm16);
+    this.utteranceFrames.push({ pcm16: chunk.pcm16, rms: chunk.rms });
     if (chunk.rms >= this.tracker.sustainThreshold) {
       this.speechActiveChunks++;
       this.trailingSilenceChunks = 0;
@@ -249,50 +297,148 @@ export class EcoVadSegmenter {
       this.trailingSilenceChunks++;
     }
 
-    // 1. Natural sentence pause (600ms silence)
+    // 1. Natural sentence pause (800ms silence default, retaining 300ms trailing pad and seeding pre-roll)
     if (this.trailingSilenceChunks >= this.pauseCutMax) {
-      const excessSilence = Math.max(0, this.trailingSilenceChunks - 2);
+      const effectiveTrailingPad = Math.min(
+        this.trailingPadMax,
+        Math.max(2, this.pauseCutMax - 2)
+      );
+      const excessSilence = Math.max(
+        0,
+        this.trailingSilenceChunks - effectiveTrailingPad
+      );
       const trimmed =
         excessSilence > 0
-          ? this.utteranceChunks.slice(0, this.utteranceChunks.length - excessSilence)
-          : this.utteranceChunks;
+          ? this.utteranceFrames.slice(0, this.utteranceFrames.length - excessSilence)
+          : this.utteranceFrames;
 
-      if (this.speechActiveChunks >= this.minSpeechActiveChunks && trimmed.length > 0) {
-        this.emitSegment(trimmed, this.utteranceStartOffsetMs);
+      const didEmit =
+        this.speechActiveChunks >= this.minSpeechActiveChunks && trimmed.length > 0;
+      if (didEmit) {
+        this.emitSegment(
+          trimmed,
+          this.utteranceStartOffsetMs,
+          this.currentUtteranceHasOverlap,
+          this.currentOverlapCount
+        );
+      }
+
+      if (this.preRollMax > 0) {
+        const seedCount = didEmit
+          ? Math.min(
+              this.preRollMax,
+              excessSilence > 0
+                ? excessSilence
+                : Math.min(2, this.trailingSilenceChunks)
+            )
+          : Math.min(this.preRollMax, this.trailingSilenceChunks);
+        this.preRollFrames =
+          seedCount > 0 ? this.utteranceFrames.slice(-seedCount) : [];
+      } else {
+        this.preRollFrames = [];
       }
 
       this.isSpeaking = false;
-      this.utteranceChunks = [];
+      this.utteranceFrames = [];
+      this.currentUtteranceHasOverlap = false;
+      this.currentOverlapCount = 0;
       this.speechActiveChunks = 0;
       this.trailingSilenceChunks = 0;
       this.onActivityChange?.(false, this.getSavedPercent());
       return;
     }
 
-    // 2. Soft breath cut on long continuous speech (>= 6.5s with >= 200ms micro-pause)
+    // 2. Soft breath cut on long continuous speech (>= 6.5s with 200-300ms micro-pause):
+    // Stay in speaking state carrying breath frames so soft continuation words are never dropped.
+    const midpoint = Math.min(
+      this.softMaxChunks + 15,
+      Math.floor((this.softMaxChunks + this.hardMaxChunks) / 2)
+    );
+    const softMinPause = this.utteranceFrames.length >= midpoint ? 2 : 3;
     if (
-      this.utteranceChunks.length >= this.softMaxChunks &&
-      this.trailingSilenceChunks >= 2
+      this.utteranceFrames.length >= this.softMaxChunks &&
+      this.trailingSilenceChunks >= softMinPause
     ) {
       if (this.speechActiveChunks >= this.minSpeechActiveChunks) {
-        this.emitSegment(this.utteranceChunks, this.utteranceStartOffsetMs);
+        this.emitSegment(
+          this.utteranceFrames,
+          this.utteranceStartOffsetMs,
+          this.currentUtteranceHasOverlap,
+          this.currentOverlapCount
+        );
       }
-      this.isSpeaking = false;
-      this.utteranceChunks = [];
+      const carryCount = Math.min(3, this.trailingSilenceChunks);
+      const carryOver = this.utteranceFrames.slice(-carryCount);
+      this.utteranceStartOffsetMs = Math.max(
+        0,
+        elapsedOffsetMs - carryOver.length * 100
+      );
+      this.utteranceFrames = [...carryOver];
+      this.currentUtteranceHasOverlap = false;
+      this.currentOverlapCount = carryOver.length;
       this.speechActiveChunks = 0;
-      this.trailingSilenceChunks = 0;
-      this.onActivityChange?.(false, this.getSavedPercent());
+      this.trailingSilenceChunks = carryOver.length;
       return;
     }
 
-    // 3. Hard ceiling for rapid non-stop speech (>= 9.5s with zero pause): keep 200ms overlap
-    if (this.utteranceChunks.length >= this.hardMaxChunks) {
-      const overlap = this.utteranceChunks.slice(-2);
-      this.emitSegment(this.utteranceChunks, this.utteranceStartOffsetMs);
-      this.utteranceStartOffsetMs = Math.max(0, elapsedOffsetMs - overlap.length * 100);
-      this.utteranceChunks = [...overlap];
-      this.speechActiveChunks = 1;
-      this.trailingSilenceChunks = 0;
+    // 3. Hard ceiling for rapid non-stop speech (>= 9.5s with zero pause): split at lowest-energy valley with overlap
+    if (this.utteranceFrames.length >= this.hardMaxChunks) {
+      const len = this.utteranceFrames.length;
+      const searchWindow = Math.min(25, Math.floor(len * 0.25));
+      const minEndMargin = Math.min(4, Math.floor(len * 0.1));
+      const searchStart = Math.max(2, len - searchWindow);
+      const searchEnd = Math.max(searchStart, len - minEndMargin - 1);
+
+      let valleyIdx = Math.max(1, len - 3);
+      if (len > 6 && searchEnd > searchStart) {
+        let bestScore = Infinity;
+        for (let i = searchStart; i < searchEnd; i++) {
+          const score =
+            this.utteranceFrames[i].rms + this.utteranceFrames[i + 1].rms;
+          if (score <= bestScore) {
+            bestScore = score;
+            valleyIdx = i;
+          }
+        }
+      }
+
+      const emitEnd = Math.min(len, valleyIdx + 3);
+      const nextStart = Math.max(0, Math.min(valleyIdx - 1, emitEnd - 2));
+      const toEmit = this.utteranceFrames.slice(0, emitEnd);
+      const remaining = this.utteranceFrames.slice(nextStart);
+
+      if (
+        this.speechActiveChunks >= this.minSpeechActiveChunks &&
+        toEmit.length > 0
+      ) {
+        this.emitSegment(
+          toEmit,
+          this.utteranceStartOffsetMs,
+          this.currentUtteranceHasOverlap,
+          this.currentOverlapCount
+        );
+      }
+
+      this.utteranceStartOffsetMs = Math.max(
+        0,
+        elapsedOffsetMs - remaining.length * 100
+      );
+      this.utteranceFrames = [...remaining];
+      this.currentUtteranceHasOverlap = true;
+      this.currentOverlapCount = Math.max(0, emitEnd - nextStart);
+
+      let activeCount = 0;
+      let trailSilence = 0;
+      for (const frame of remaining) {
+        if (frame.rms >= this.tracker.sustainThreshold) {
+          activeCount++;
+          trailSilence = 0;
+        } else {
+          trailSilence++;
+        }
+      }
+      this.speechActiveChunks = activeCount;
+      this.trailingSilenceChunks = trailSilence;
     }
   }
 
@@ -300,47 +446,88 @@ export class EcoVadSegmenter {
    * Flushes any trailing spoken audio immediately when the user presses Stop.
    */
   flushRemaining(): void {
-    if (this.isSpeaking && this.utteranceChunks.length > 0) {
-      const excessSilence = Math.max(0, this.trailingSilenceChunks - 2);
+    if (this.isSpeaking && this.utteranceFrames.length > 0) {
+      const effectiveTrailingPad = Math.min(
+        this.trailingPadMax,
+        Math.max(2, this.pauseCutMax - 2)
+      );
+      const excessSilence = Math.max(
+        0,
+        this.trailingSilenceChunks - effectiveTrailingPad
+      );
       const trimmed =
         excessSilence > 0
-          ? this.utteranceChunks.slice(0, this.utteranceChunks.length - excessSilence)
-          : this.utteranceChunks;
+          ? this.utteranceFrames.slice(0, this.utteranceFrames.length - excessSilence)
+          : this.utteranceFrames;
 
       if (this.speechActiveChunks >= 1 && trimmed.length > 0) {
-        this.emitSegment(trimmed, this.utteranceStartOffsetMs);
+        this.emitSegment(
+          trimmed,
+          this.utteranceStartOffsetMs,
+          this.currentUtteranceHasOverlap,
+          this.currentOverlapCount
+        );
+      }
+    } else if (!this.isSpeaking && this.preRollFrames.length > 0) {
+      let softActive = 0;
+      for (const frame of this.preRollFrames) {
+        if (frame.rms >= this.tracker.sustainThreshold) {
+          softActive++;
+        }
+      }
+      if (softActive >= this.minSpeechActiveChunks) {
+        const startOffset = Math.max(
+          0,
+          this.lastElapsedOffsetMs - this.preRollFrames.length * 100
+        );
+        this.emitSegment(this.preRollFrames, startOffset, false, 0);
       }
     }
 
     this.isSpeaking = false;
-    this.utteranceChunks = [];
-    this.preRollPcm = [];
+    this.utteranceFrames = [];
+    this.preRollFrames = [];
+    this.currentUtteranceHasOverlap = false;
+    this.currentOverlapCount = 0;
     this.speechActiveChunks = 0;
     this.trailingSilenceChunks = 0;
     this.onActivityChange?.(false, this.getSavedPercent());
   }
 
-  private emitSegment(chunks: Int16Array[], startOffsetMs: number): void {
-    this.emittedChunks += chunks.length;
-    const wavBase64 = encodePcmChunksToWavBase64(chunks, 16000);
+  private emitSegment(
+    frames: BufferedPcmFrame[],
+    startOffsetMs: number,
+    hasOverlapWithPrevious: boolean,
+    overlapCount: number
+  ): void {
+    this.emittedChunks += Math.max(0, frames.length - overlapCount);
+    const wavBase64 = encodePcmChunksToWavBase64(
+      frames.map((f) => f.pcm16),
+      16000
+    );
     this.onUtteranceWav({
       wavBase64,
       startOffsetMs,
-      durationMs: chunks.length * 100,
+      durationMs: frames.length * 100,
+      ...(hasOverlapWithPrevious ? { hasOverlapWithPrevious: true } : {}),
     });
   }
 
   getSavedPercent(): number {
     if (this.totalChunks === 0) return 0;
-    const activePlusBuffered =
-      this.emittedChunks + (this.isSpeaking ? this.utteranceChunks.length : 0);
+    const bufferedUnique = this.isSpeaking
+      ? Math.max(0, this.utteranceFrames.length - this.currentOverlapCount)
+      : 0;
+    const activePlusBuffered = this.emittedChunks + bufferedUnique;
     const skipped = Math.max(0, this.totalChunks - activePlusBuffered);
     return Math.round((skipped / this.totalChunks) * 100);
   }
 
   getStats(): VadStats {
-    const forwardedChunks =
-      this.emittedChunks + (this.isSpeaking ? this.utteranceChunks.length : 0);
+    const bufferedUnique = this.isSpeaking
+      ? Math.max(0, this.utteranceFrames.length - this.currentOverlapCount)
+      : 0;
+    const forwardedChunks = this.emittedChunks + bufferedUnique;
     const skippedChunks = Math.max(0, this.totalChunks - forwardedChunks);
     return {
       totalChunks: this.totalChunks,
@@ -352,10 +539,13 @@ export class EcoVadSegmenter {
   }
 
   reset(): void {
-    this.preRollPcm = [];
-    this.utteranceChunks = [];
+    this.preRollFrames = [];
+    this.utteranceFrames = [];
     this.utteranceStartOffsetMs = 0;
     this.isSpeaking = false;
+    this.currentUtteranceHasOverlap = false;
+    this.currentOverlapCount = 0;
+    this.lastElapsedOffsetMs = 0;
     this.speechActiveChunks = 0;
     this.trailingSilenceChunks = 0;
     this.totalChunks = 0;

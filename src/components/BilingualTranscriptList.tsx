@@ -90,7 +90,7 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
     if (vadEnabled && !isVadSpeaking) {
       return (
         <span style={{ color: 'var(--ink-muted)', fontSize: '0.85rem' }}>
-          🛡️ VAD 靜音省流待命中（已暫停靜音封包，開口即 400ms 預緩衝無縫續傳）⋯
+          🛡️ VAD 靜音省流待命中（已暫停靜音封包，開口即 600ms 預緩衝無縫續傳）⋯
         </span>
       );
     }

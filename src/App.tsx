@@ -18,6 +18,7 @@ import {
   transcribeAndTranslateWavEco,
   transcribeWavFallbackFast,
   translateUtteranceFast,
+  trimBoundaryOverlap,
 } from './services/geminiTextService';
 import { GeminiLiveTranscriber } from './services/liveTranscriber';
 import {
@@ -133,6 +134,10 @@ export const App: React.FC = () => {
   const ecoSegmenterRef = useRef<EcoVadSegmenter | null>(null);
   const recordingModeRef = useRef<TranscriptionMode>(settings.transcriptionMode);
   const sessionGenerationRef = useRef<number>(0);
+  const ecoSeqRef = useRef<number>(0);
+  const ecoMetaMapRef = useRef<
+    Map<string, { seq: number; hasOverlapWithPrevious: boolean }>
+  >(new Map());
   const translationQueueRef = useRef<ParallelTranslationQueue>(
     new ParallelTranslationQueue(3)
   );
@@ -283,17 +288,31 @@ export const App: React.FC = () => {
   }, []);
 
   const enqueueEcoUtterance = useCallback(
-    (wavBase64: string, startOffsetMs: number) => {
+    (
+      wavBase64: string,
+      startOffsetMs: number,
+      hasOverlapWithPrevious = false
+    ) => {
       const apiKey = settingsRef.current.apiKey.trim();
       if (!apiKey) return;
       const gen = sessionGenerationRef.current;
+      const seq = ++ecoSeqRef.current;
 
       setPendingEcoUtterances((n) => n + 1);
       ecoQueueRef.current.enqueue(async () => {
         try {
-          const recentContext = segmentsRef.current
-            .slice(-3)
-            .map((s) => s.verbatimText);
+          const preceding = segmentsRef.current
+            .filter((s) => (ecoMetaMapRef.current.get(s.id)?.seq ?? -1) < seq)
+            .sort(
+              (a, b) =>
+                (ecoMetaMapRef.current.get(a.id)?.seq ?? 0) -
+                (ecoMetaMapRef.current.get(b.id)?.seq ?? 0)
+            );
+          const immediatePrev = preceding.find(
+            (s) => ecoMetaMapRef.current.get(s.id)?.seq === seq - 1
+          );
+          const recentContext = preceding.slice(-3).map((s) => s.verbatimText);
+
           const result = await transcribeAndTranslateWavEco({
             apiKey,
             wavBase64,
@@ -301,9 +320,22 @@ export const App: React.FC = () => {
             targetLanguage: settingsRef.current.targetLanguage,
             customVocabulary: settingsRef.current.customVocabulary,
             recentContext,
+            overlapFromPrevious: Boolean(hasOverlapWithPrevious && immediatePrev),
           });
           if (sessionGenerationRef.current !== gen) return;
-          if (!result.verbatimText) return;
+
+          let verbatimText = result.verbatimText;
+          if (!verbatimText) return;
+
+          if (hasOverlapWithPrevious) {
+            const prevNow = segmentsRef.current.find(
+              (s) => ecoMetaMapRef.current.get(s.id)?.seq === seq - 1
+            );
+            if (prevNow) {
+              verbatimText = trimBoundaryOverlap(prevNow.verbatimText, verbatimText);
+              if (!verbatimText) return;
+            }
+          }
 
           const hasValidTranslation =
             Boolean(result.translatedText) && !result.translationFailed;
@@ -311,15 +343,40 @@ export const App: React.FC = () => {
             id: crypto.randomUUID(),
             timestampMs: startOffsetMs,
             formattedTime: formatElapsedTimestamp(startOffsetMs),
-            verbatimText: result.verbatimText,
+            verbatimText,
             translatedText: hasValidTranslation ? result.translatedText : '',
             translationStatus: hasValidTranslation ? 'done' : 'error',
             detectedLanguage: result.detectedLanguage,
           };
+          ecoMetaMapRef.current.set(newSegment.id, { seq, hasOverlapWithPrevious });
 
-          const updated = [...segmentsRef.current, newSegment].sort(
-            (a, b) => a.timestampMs - b.timestampMs
+          let updated = [...segmentsRef.current, newSegment].sort(
+            (a, b) =>
+              (ecoMetaMapRef.current.get(a.id)?.seq ?? a.timestampMs) -
+              (ecoMetaMapRef.current.get(b.id)?.seq ?? b.timestampMs)
           );
+
+          const nextSeg = updated.find(
+            (s) => ecoMetaMapRef.current.get(s.id)?.seq === seq + 1
+          );
+          if (
+            nextSeg &&
+            ecoMetaMapRef.current.get(nextSeg.id)?.hasOverlapWithPrevious
+          ) {
+            const trimmedNext = trimBoundaryOverlap(
+              newSegment.verbatimText,
+              nextSeg.verbatimText
+            );
+            if (!trimmedNext) {
+              ecoMetaMapRef.current.delete(nextSeg.id);
+              updated = updated.filter((s) => s.id !== nextSeg.id);
+            } else if (trimmedNext !== nextSeg.verbatimText) {
+              updated = updated.map((s) =>
+                s.id === nextSeg.id ? { ...s, verbatimText: trimmedNext } : s
+              );
+            }
+          }
+
           segmentsRef.current = updated;
           setSegments(updated);
         } catch (err) {
@@ -342,6 +399,8 @@ export const App: React.FC = () => {
   const resetSessionWorkspace = useCallback(() => {
     clearDemoTimers();
     sessionGenerationRef.current += 1;
+    ecoSeqRef.current = 0;
+    ecoMetaMapRef.current.clear();
     setIsDemoSession(false);
     const freshId = crypto.randomUUID();
     const now = Date.now();
@@ -401,8 +460,8 @@ export const App: React.FC = () => {
     // Branch 1: Quota-Saver ("超省額度") Mode — Local VAD sentence slicing + single-call Flash-Lite (~80% cheaper)
     if (activeMode === 'eco') {
       const ecoSegmenter = new EcoVadSegmenter({
-        onUtteranceWav: ({ wavBase64, startOffsetMs }) => {
-          enqueueEcoUtterance(wavBase64, startOffsetMs);
+        onUtteranceWav: ({ wavBase64, startOffsetMs, hasOverlapWithPrevious }) => {
+          enqueueEcoUtterance(wavBase64, startOffsetMs, hasOverlapWithPrevious);
         },
         onActivityChange: (speaking, savedPct) => {
           setIsVadSpeaking(speaking);
@@ -556,7 +615,7 @@ export const App: React.FC = () => {
 - 每月 **$10 USD** 預算即可錄製長達 **75 ～ 100 小時**的課程、演講與會議。
 
 ### 📌 細節整理
-- 靜音與停頓期間完全不送出任何封包（0 Token 消耗），並內建 **400ms 預緩衝**確保開口首字不漏聽。
+- 靜音與停頓期間完全不送出任何封包（0 Token 消耗），並內建 **600ms 預緩衝**確保開口首字不漏聽。
 - 每講完一句話約 1 秒內即同步貼出「原音逐字稿 ＋ 台灣繁體中文譯文」，按下停止同樣於 **2 秒內**產出重點摘要。
 
 ### 🔍 專有名詞
@@ -567,7 +626,7 @@ export const App: React.FC = () => {
 - 透過「邊錄邊逐句翻譯」與靜音自動暫停封包機制，兼顧 0.2 秒逐字跳動體驗與省流效益。
 
 ### 📌 細節整理
-- 本地 VAD 內建 **400ms 前置緩衝**，有人說話時逐字串流，安靜滿 800ms 自動暫停傳送音訊封包。
+- 本地 VAD 內建 **600ms 前置緩衝**，有人說話時逐字串流，安靜滿 700ms 自動暫停傳送音訊封包。
 - 每句定稿當下即由 **Gemini 3.5 Flash-Lite** 背景同步整理為繁體中文，兼顧原音忠實度與閱讀流暢度。
 
 ### 🔍 專有名詞

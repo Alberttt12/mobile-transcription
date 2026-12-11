@@ -319,6 +319,77 @@ export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
   }
 }
 
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/;
+const EDGE_PUNCT_END_RE = /[\s,.;:!?'"()[\]{}，。、；：！？「」『』（）—\-…]+$/;
+const EDGE_PUNCT_START_RE = /^[\s,.;:!?'"()[\]{}，。、；：！？「」『』（）—\-…]+/;
+const LEADING_SEP_AFTER_CUT_RE = /^[\s,.;:!?，。、；：！？]+/;
+
+/**
+ * Deterministically removes duplicate words at the boundary when a hard-cut Eco segment
+ * contains ~400ms of overlapping audio with the preceding segment.
+ */
+export function trimBoundaryOverlap(prevText: string, nextText: string): string {
+  const prev = prevText.trim();
+  const next = nextText.trim();
+  if (!prev || !next) return next;
+
+  const prevCore = prev.replace(EDGE_PUNCT_END_RE, '');
+  const nextCore = next.replace(EDGE_PUNCT_START_RE, '');
+  if (!prevCore || !nextCore) return next;
+
+  const prevTailChar = prevCore[prevCore.length - 1];
+  const nextHeadChar = nextCore[0];
+  if (CJK_CHAR_RE.test(prevTailChar) && CJK_CHAR_RE.test(nextHeadChar)) {
+    const maxChars = Math.min(6, prevCore.length, nextCore.length);
+    for (let k = maxChars; k >= 2; k--) {
+      if (prevCore.slice(-k) === nextCore.slice(0, k)) {
+        return nextCore.slice(k).replace(LEADING_SEP_AFTER_CUT_RE, '').trim();
+      }
+    }
+    return next;
+  }
+
+  const tokenRegex = /[\p{L}\p{N}']+/gu;
+  const extractTokens = (text: string) => {
+    const tokens: Array<{ norm: string; start: number; end: number }> = [];
+    for (const match of text.matchAll(tokenRegex)) {
+      if (match.index !== undefined) {
+        tokens.push({
+          norm: match[0].toLowerCase(),
+          start: match.index,
+          end: match.index + match[0].length,
+        });
+      }
+    }
+    return tokens;
+  };
+
+  const prevTokens = extractTokens(prev).slice(-4);
+  const nextTokens = extractTokens(next).slice(0, 4);
+  const maxWords = Math.min(4, prevTokens.length, nextTokens.length);
+
+  for (let k = maxWords; k >= 1; k--) {
+    if (k === 1 && nextTokens[0].norm.length < 2) {
+      continue;
+    }
+    const prevSlice = prevTokens.slice(prevTokens.length - k);
+    const nextSlice = nextTokens.slice(0, k);
+    let allMatch = true;
+    for (let i = 0; i < k; i++) {
+      if (prevSlice[i].norm !== nextSlice[i].norm) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      const cutPos = nextTokens[k - 1].end;
+      return next.slice(cutPos).replace(LEADING_SEP_AFTER_CUT_RE, '').trim();
+    }
+  }
+
+  return next;
+}
+
 /**
  * Quota-Saver ("超省額度") single-call audio pipeline:
  * Sends a VAD-trimmed spoken utterance WAV to `gemini-3.5-flash-lite` ($0.30/1M audio input)
@@ -332,6 +403,7 @@ export async function transcribeAndTranslateWavEco(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext?: string[];
+  overlapFromPrevious?: boolean;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<EcoUtteranceResult> {
@@ -342,6 +414,7 @@ export async function transcribeAndTranslateWavEco(params: {
     targetLanguage,
     customVocabulary,
     recentContext = [],
+    overlapFromPrevious = false,
     clientFactory,
     onUsage,
   } = params;
@@ -352,12 +425,16 @@ export async function transcribeAndTranslateWavEco(params: {
   const vocabHint = customVocabulary?.trim()
     ? `\n專有名詞詞庫提示：${customVocabulary.trim()}。`
     : '';
+  const overlapNote =
+    overlapFromPrevious && recentContext.length > 0
+      ? '\n注意：本段開頭可能包含約 0.4 秒與上一句尾端重疊的緩衝音訊，若重疊字詞已出現在上一句結尾請避免重複輸出，但切勿漏掉任何新字詞。'
+      : '';
   const contextBlock =
     recentContext.length > 0
-      ? `\n前文脈絡（僅供專有名詞與代名詞一致性參考，切勿重複輸出前文）：\n${recentContext
+      ? `\n前文脈絡（僅供專有名詞、代名詞與語意連貫參考；請仍完整轉錄本段音訊實際聽到的所有內容）：\n${recentContext
           .slice(-3)
           .map((c, idx) => `${idx + 1}. ${c}`)
-          .join('\n')}`
+          .join('\n')}${overlapNote}`
       : '';
 
   const translationRule =
@@ -368,7 +445,7 @@ export async function transcribeAndTranslateWavEco(params: {
   const prompt = `請聽取這段語音，一次完成「原文逐字稿」與「${targetLanguage}翻譯」，並嚴格以 JSON 物件回覆：
 
 規則：
-1. "verbatim"：忠實保留說話者的原語言文字與專有名詞拼寫。若音訊中完全只有背景雜音、呼吸聲、咳嗽或靜音而無可辨識人聲詞彙，請務必回傳 {"verbatim": "", "translation": "", "language": ""}。
+1. "verbatim"：從頭到尾完整、忠實地轉錄音訊中聽到的每一個字詞（包含句首與句尾的短字、連接詞、冠詞、介系詞與輕聲收尾詞，切勿省略或截斷），保留說話者的原語言文字與專有名詞拼寫。僅當整段音訊完全只有背景雜音、呼吸聲、咳嗽或靜音而無任何可辨識人聲詞彙時，才回傳 {"verbatim": "", "translation": "", "language": ""}。
 2. "translation"：${translationRule}${langHint}${vocabHint}${contextBlock}`;
 
   const response = await ai.models.generateContent({
