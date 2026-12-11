@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Clock, Leaf, Mic, Play, Settings, ShieldCheck, Zap } from 'lucide-react';
+import { Clock, Coins, Leaf, Mic, Play, Settings, ShieldCheck, Zap } from 'lucide-react';
 import { BilingualTranscriptList } from './components/BilingualTranscriptList';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { RecorderDock } from './components/RecorderDock';
 import { SettingsModal } from './components/SettingsModal';
 import { SummaryAndChatPanel } from './components/SummaryAndChatPanel';
+import { UsageMonitorModal } from './components/UsageMonitorModal';
 import {
   MobileAudioCapture,
   PreConnectRingBuffer,
@@ -27,6 +28,7 @@ import {
   saveAppSettings,
   saveSessionRecord,
 } from './services/storage';
+import { formatUsd, usageMonitor } from './services/usageMonitor';
 import { EcoVadSegmenter, LiveVadStreamGate } from './services/vadEngine';
 import {
   resolveBcp47LanguageCodes,
@@ -40,6 +42,7 @@ import {
   type TranscriptSegment,
   type TranscriptViewMode,
 } from './types/recording';
+import type { UsageSnapshot } from './types/usage';
 import {
   copyTextToClipboard,
   downloadMarkdownFile,
@@ -112,6 +115,10 @@ export const App: React.FC = () => {
   const [historyRecords, setHistoryRecords] = useState<RecordingSessionRecord[]>([]);
   const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isUsageMonitorOpen, setIsUsageMonitorOpen] = useState<boolean>(false);
+  const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot>(() =>
+    usageMonitor.getSnapshot()
+  );
   const [isDemoSession, setIsDemoSession] = useState<boolean>(false);
 
   // Mutable refs for real-time audio & streaming callbacks without stale closures
@@ -139,6 +146,23 @@ export const App: React.FC = () => {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    const syncSnapshot = () => {
+      setUsageSnapshot(usageMonitor.getSnapshot());
+    };
+    const unsubscribe = usageMonitor.subscribe(syncSnapshot);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        usageMonitor.refreshDateBoundary();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -468,6 +492,9 @@ export const App: React.FC = () => {
         },
         onStatusNotice: (notice) => {
           setStatusNotice(notice);
+        },
+        onUsage: (delta) => {
+          usageMonitor.recordUsage(delta);
         },
         onError: (err) => {
           setErrorBanner(err.message);
@@ -1033,6 +1060,31 @@ export const App: React.FC = () => {
 
         <div className="top-actions">
           <button
+            id="btn-open-usage-monitor"
+            type="button"
+            className={`icon-btn usage-pill-btn ${
+              usageSnapshot.budgetStatus === 'exceeded'
+                ? 'is-exceeded'
+                : usageSnapshot.budgetStatus === 'warning'
+                ? 'is-warning'
+                : ''
+            }`}
+            onClick={() => setIsUsageMonitorOpen(true)}
+            aria-label={`API 本月用量 ${formatUsd(usageSnapshot.month.usdCost, 'pill')}`}
+            title={`本月預估 API 用量 ${formatUsd(usageSnapshot.month.usdCost, 'full')}${
+              usageSnapshot.config.monthlyBudgetUsd > 0
+                ? ` / 預算 $${usageSnapshot.config.monthlyBudgetUsd.toFixed(2)}`
+                : ''
+            }（點擊開啟詳細監測）`}
+          >
+            <Coins size={14} />
+            <span className="usage-pill-amount">
+              {formatUsd(usageSnapshot.month.usdCost, 'pill')}
+            </span>
+            {isRecordingActive && <span className="usage-live-dot" aria-hidden="true" />}
+          </button>
+
+          <button
             id="btn-open-history"
             type="button"
             className="icon-btn"
@@ -1288,6 +1340,27 @@ export const App: React.FC = () => {
             showToast('設定已儲存於本機');
           }}
           onClose={() => setIsSettingsOpen(false)}
+        />
+      )}
+
+      {isUsageMonitorOpen && (
+        <UsageMonitorModal
+          isOpen={isUsageMonitorOpen}
+          snapshot={usageSnapshot}
+          isRecordingActive={isRecordingActive}
+          onClose={() => setIsUsageMonitorOpen(false)}
+          onUpdateMonthlyBudget={(usd) => usageMonitor.updateMonthlyBudget(usd)}
+          onUpdateModelPricing={(model, partial) =>
+            usageMonitor.updateModelPricing(model, partial)
+          }
+          onResetPricing={() => {
+            usageMonitor.resetPricingToDefaults();
+            showToast('已還原官方預設單價並重算費用');
+          }}
+          onResetUsage={() => {
+            usageMonitor.resetUsageLedger();
+            showToast('已歸零 API 用量統計');
+          }}
         />
       )}
 

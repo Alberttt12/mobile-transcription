@@ -5,6 +5,8 @@ import type {
   TargetLanguage,
   TranscriptSegment,
 } from '../types/recording';
+import type { ApiTokenUsageDelta, TrackedModelId } from '../types/usage';
+import { extractGenerateContentUsage, usageMonitor } from './usageMonitor';
 
 export const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
 export const SUMMARY_AND_QA_MODEL = 'gemini-4-hydrogen';
@@ -16,6 +18,32 @@ function createClient(apiKey: string): GoogleGenAI {
     apiKey,
     httpOptions: { apiVersion: 'v1beta' },
   });
+}
+
+function getRawUsageMetadata(responseOrChunk: unknown): unknown {
+  if (!responseOrChunk || typeof responseOrChunk !== 'object') return undefined;
+  const obj = responseOrChunk as Record<string, unknown>;
+  return obj['usageMetadata'] ?? obj['usage_metadata'];
+}
+
+function reportUsageMetadata(
+  model: TrackedModelId,
+  rawUsage: unknown,
+  onUsage?: (delta: ApiTokenUsageDelta) => void
+): void {
+  const parsed = extractGenerateContentUsage(rawUsage);
+  if (!parsed) return;
+  const delta: ApiTokenUsageDelta = {
+    model,
+    inputTokens: parsed.inputTokens,
+    outputTokens: parsed.outputTokens,
+    requestDelta: 1,
+  };
+  if (onUsage) {
+    onUsage(delta);
+  } else {
+    usageMonitor.recordUsage(delta);
+  }
 }
 
 function describeSourceLanguageHint(mode?: InputLanguageMode): string {
@@ -34,13 +62,19 @@ function describeSourceLanguageHint(mode?: InputLanguageMode): string {
 /**
  * Verifies that a user-entered Gemini API key is valid in <1 second.
  */
-export async function verifyGeminiApiKey(apiKey: string): Promise<void> {
+export async function verifyGeminiApiKey(
+  apiKey: string,
+  options?: {
+    clientFactory?: GenAIClientFactory;
+    onUsage?: (delta: ApiTokenUsageDelta) => void;
+  }
+): Promise<void> {
   const trimmed = apiKey.trim();
   if (!trimmed) {
     throw new Error('請先輸入 Gemini API Key。');
   }
-  const ai = createClient(trimmed);
-  await ai.models.generateContent({
+  const ai = (options?.clientFactory ?? createClient)(trimmed);
+  const response = await ai.models.generateContent({
     model: FAST_TEXT_MODEL,
     contents: 'Reply OK',
     config: {
@@ -50,6 +84,11 @@ export async function verifyGeminiApiKey(apiKey: string): Promise<void> {
       },
     },
   });
+  reportUsageMetadata(
+    FAST_TEXT_MODEL,
+    getRawUsageMetadata(response),
+    options?.onUsage
+  );
 }
 
 /**
@@ -62,9 +101,18 @@ export async function transcribeWavFallbackFast(params: {
   wavBase64: string;
   inputLanguage?: InputLanguageMode;
   customVocabulary?: string;
+  clientFactory?: GenAIClientFactory;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
-  const { apiKey, wavBase64, inputLanguage, customVocabulary } = params;
-  const ai = createClient(apiKey);
+  const {
+    apiKey,
+    wavBase64,
+    inputLanguage,
+    customVocabulary,
+    clientFactory = createClient,
+    onUsage,
+  } = params;
+  const ai = clientFactory(apiKey);
   const langHintStr = describeSourceLanguageHint(inputLanguage);
   const langHint = langHintStr ? `\n主要語音語言：${langHintStr}。` : '';
   const vocabHint = customVocabulary?.trim()
@@ -90,6 +138,8 @@ export async function transcribeWavFallbackFast(params: {
       },
     },
   });
+
+  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
 
   return (response.text ?? '').trim();
 }
@@ -161,6 +211,7 @@ export async function transcribeAndTranslateWavEco(params: {
   customVocabulary?: string;
   recentContext?: string[];
   clientFactory?: (apiKey: string) => GoogleGenAI;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<EcoUtteranceResult> {
   const {
     apiKey,
@@ -170,6 +221,7 @@ export async function transcribeAndTranslateWavEco(params: {
     customVocabulary,
     recentContext = [],
     clientFactory,
+    onUsage,
   } = params;
 
   const ai = clientFactory ? clientFactory(apiKey) : createClient(apiKey);
@@ -219,6 +271,8 @@ export async function transcribeAndTranslateWavEco(params: {
     },
   });
 
+  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
+
   return parseEcoUtteranceJson(response.text ?? '');
 }
 
@@ -233,6 +287,7 @@ export async function translateUtteranceFast(params: {
   targetLanguage: TargetLanguage;
   recentContext: string[];
   clientFactory?: GenAIClientFactory;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
   const {
     apiKey,
@@ -241,6 +296,7 @@ export async function translateUtteranceFast(params: {
     targetLanguage,
     recentContext,
     clientFactory = createClient,
+    onUsage,
   } = params;
   const ai = clientFactory(apiKey);
 
@@ -269,6 +325,8 @@ export async function translateUtteranceFast(params: {
       },
     },
   });
+
+  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
 
   return (response.text ?? '').trim() || verbatimText;
 }
@@ -345,8 +403,15 @@ export async function streamStructuredSummary(params: {
   segments: TranscriptSegment[];
   onChunk: (accumulatedMarkdown: string) => void;
   clientFactory?: GenAIClientFactory;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
-  const { apiKey, segments, onChunk, clientFactory = createClient } = params;
+  const {
+    apiKey,
+    segments,
+    onChunk,
+    clientFactory = createClient,
+    onUsage,
+  } = params;
   if (segments.length === 0) {
     const emptyMsg = '### 💡 主要重點\n- 未偵測到語音內容，請確認麥克風音量後重試。';
     onChunk(emptyMsg);
@@ -367,11 +432,22 @@ export async function streamStructuredSummary(params: {
   });
 
   let accumulated = '';
-  for await (const chunk of stream) {
-    const piece = chunk.text ?? '';
-    if (piece) {
-      accumulated += piece;
-      onChunk(accumulated);
+  let latestUsage: unknown;
+  try {
+    for await (const chunk of stream) {
+      const rawUsage = getRawUsageMetadata(chunk);
+      if (rawUsage) {
+        latestUsage = rawUsage;
+      }
+      const piece = chunk.text ?? '';
+      if (piece) {
+        accumulated += piece;
+        onChunk(accumulated);
+      }
+    }
+  } finally {
+    if (latestUsage) {
+      reportUsageMetadata(SUMMARY_AND_QA_MODEL, latestUsage, onUsage);
     }
   }
 
@@ -390,6 +466,7 @@ export async function streamFollowUpAnswer(params: {
   question: string;
   onChunk: (accumulatedAnswer: string) => void;
   clientFactory?: GenAIClientFactory;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
   const {
     apiKey,
@@ -399,6 +476,7 @@ export async function streamFollowUpAnswer(params: {
     question,
     onChunk,
     clientFactory = createClient,
+    onUsage,
   } = params;
   const ai = clientFactory(apiKey);
 
@@ -444,11 +522,22 @@ ${historyText}
   });
 
   let accumulated = '';
-  for await (const chunk of stream) {
-    const piece = chunk.text ?? '';
-    if (piece) {
-      accumulated += piece;
-      onChunk(accumulated);
+  let latestUsage: unknown;
+  try {
+    for await (const chunk of stream) {
+      const rawUsage = getRawUsageMetadata(chunk);
+      if (rawUsage) {
+        latestUsage = rawUsage;
+      }
+      const piece = chunk.text ?? '';
+      if (piece) {
+        accumulated += piece;
+        onChunk(accumulated);
+      }
+    }
+  } finally {
+    if (latestUsage) {
+      reportUsageMetadata(SUMMARY_AND_QA_MODEL, latestUsage, onUsage);
     }
   }
 

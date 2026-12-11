@@ -1,0 +1,64 @@
+export type TrackedModelId =
+  | 'gemini-3.5-transcribe-live'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-4-hydrogen';
+
+export type UsagePeriodKey = 'today' | 'month' | 'all';
+
+export type BudgetStatus = 'normal' | 'warning' | 'exceeded';
+
+export interface ModelTokenCounts {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface ModelPricingRate {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+export type ModelPricingMap = Record<TrackedModelId, ModelPricingRate>;
+
+export interface UsageDayBucket {
+  byModel: Partial<Record<TrackedModelId, ModelTokenCounts>>;
+  requestCount: number;
+}
+
+export interface UsageLedgerData {
+  version: 1;
+  daily: Record<string, UsageDayBucket>;
+  archivedByModel: Partial<Record<TrackedModelId, ModelTokenCounts>>;
+  archivedRequestCount: number;
+  updatedAt: number;
+}
+
+export interface UsageMonitorConfig {
+  monthlyBudgetUsd: number;
+  pricing: ModelPricingMap;
+}
+
+export interface UsagePeriodSummary {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  usdCost: number;
+  requestCount: number;
+}
+
+export interface UsageSnapshot {
+  today: UsagePeriodSummary;
+  month: UsagePeriodSummary;
+  all: UsagePeriodSummary;
+  budgetPercent: number;
+  budgetStatus: BudgetStatus;
+  config: UsageMonitorConfig;
+  hasEstimatedLiveTokens: boolean;
+}
+
+export interface ApiTokenUsageDelta {
+  model: TrackedModelId;
+  inputTokens: number;
+  outputTokens: number;
+  requestDelta?: number;
+  isEstimated?: boolean;
+}
