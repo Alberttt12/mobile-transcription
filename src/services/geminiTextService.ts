@@ -148,11 +148,103 @@ export interface EcoUtteranceResult {
   verbatimText: string;
   translatedText: string;
   detectedLanguage?: string;
+  translationFailed?: boolean;
+}
+
+const HAN_REGEX = /[\u4e00-\u9fff]/g;
+const LATIN_REGEX = /[A-Za-zÀ-ÖØ-öø-ÿ]/g;
+const KANA_REGEX = /[\u3040-\u30ff]/g;
+const HANGUL_REGEX = /[\uac00-\ud7af]/g;
+
+function countMatches(str: string, regex: RegExp): number {
+  return (str.match(regex) ?? []).length;
+}
+
+function normalizeForCompare(str: string): string {
+  return str.toLowerCase().replace(/[\s\p{P}]+/gu, '');
+}
+
+/**
+ * Detects whether a translation output is empty or merely echoed the foreign source text
+ * (for example, returning German words in the 繁體中文 slot on long utterances).
+ */
+export function needsTranslationRepair(
+  verbatimText: string,
+  translatedText: string,
+  targetLanguage: TargetLanguage,
+  inputLanguage?: InputLanguageMode
+): boolean {
+  if (!verbatimText.trim()) return false;
+  if (!translatedText.trim()) return true;
+
+  const srcHan = countMatches(verbatimText, HAN_REGEX);
+  const srcLatin = countMatches(verbatimText, LATIN_REGEX);
+  const wordCount = verbatimText.trim().split(/\s+/).filter(Boolean).length;
+
+  if (targetLanguage === '繁體中文') {
+    const isForeignSource =
+      (inputLanguage !== undefined &&
+        inputLanguage !== 'auto' &&
+        srcHan === 0 &&
+        srcLatin >= 4) ||
+      (srcLatin >= 6 && srcLatin > srcHan * 2);
+
+    if (!isForeignSource || (wordCount <= 1 && srcLatin < 15)) {
+      return false;
+    }
+
+    const transHan = countMatches(translatedText, HAN_REGEX);
+    const transLatin = countMatches(translatedText, LATIN_REGEX);
+
+    if (transHan === 0) return true;
+    if (normalizeForCompare(translatedText) === normalizeForCompare(verbatimText)) {
+      return true;
+    }
+    if (
+      transLatin > 12 &&
+      transHan / Math.max(1, transHan + transLatin) < 0.15
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (targetLanguage === '日本語') {
+    const srcKana = countMatches(verbatimText, KANA_REGEX);
+    if (srcLatin >= 6 && srcKana === 0 && srcHan === 0 && wordCount >= 2) {
+      const transKana = countMatches(translatedText, KANA_REGEX);
+      const transHan = countMatches(translatedText, HAN_REGEX);
+      return transKana + transHan === 0;
+    }
+    return false;
+  }
+
+  if (targetLanguage === '한국어') {
+    const srcHangul = countMatches(verbatimText, HANGUL_REGEX);
+    if (srcLatin >= 6 && srcHangul === 0 && wordCount >= 2) {
+      return countMatches(translatedText, HANGUL_REGEX) === 0;
+    }
+    return false;
+  }
+
+  if (targetLanguage === 'English') {
+    const srcCjk =
+      srcHan +
+      countMatches(verbatimText, KANA_REGEX) +
+      countMatches(verbatimText, HANGUL_REGEX);
+    if (srcCjk >= 4 && srcLatin === 0) {
+      return countMatches(translatedText, LATIN_REGEX) === 0;
+    }
+    return false;
+  }
+
+  return false;
 }
 
 /**
  * Parses JSON output from Eco single-call Flash-Lite audio transcription + translation,
- * gracefully handling markdown code fences or empty/noise-only clips.
+ * gracefully handling markdown code fences, truncated JSON on long sentences, and empty clips.
+ * Never copies foreign source text into `translatedText` when translation is missing.
  */
 export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
   const cleaned = rawText
@@ -177,9 +269,7 @@ export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
       return { verbatimText: '', translatedText: '' };
     }
     const translatedText =
-      typeof parsed.translation === 'string' && parsed.translation.trim()
-        ? parsed.translation.trim()
-        : verbatimText;
+      typeof parsed.translation === 'string' ? parsed.translation.trim() : '';
     const detectedLanguage =
       typeof parsed.language === 'string' && parsed.language.trim()
         ? parsed.language.trim()
@@ -190,9 +280,41 @@ export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
       ...(detectedLanguage ? { detectedLanguage } : {}),
     };
   } catch {
+    const unescapeJsonString = (s: string): string =>
+      s
+        .replace(/\\n/g, '\n')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+        .trim();
+
+    const verbatimMatch = cleaned.match(/"verbatim"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    if (verbatimMatch) {
+      const verbatimText = unescapeJsonString(verbatimMatch[1]);
+      if (!verbatimText) {
+        return { verbatimText: '', translatedText: '' };
+      }
+      const translationMatch = cleaned.match(
+        /"translation"\s*:\s*"((?:[^"\\]|\\.)*)"/
+      );
+      const translatedText = translationMatch
+        ? unescapeJsonString(translationMatch[1])
+        : '';
+      const langMatch = cleaned.match(/"language"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      const detectedLanguage = langMatch ? unescapeJsonString(langMatch[1]) : '';
+      return {
+        verbatimText,
+        translatedText,
+        ...(detectedLanguage ? { detectedLanguage } : {}),
+      };
+    }
+
+    if (cleaned.startsWith('{')) {
+      return { verbatimText: '', translatedText: '' };
+    }
+
     return {
       verbatimText: cleaned,
-      translatedText: cleaned,
+      translatedText: '',
     };
   }
 }
@@ -201,7 +323,7 @@ export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
  * Quota-Saver ("超省額度") single-call audio pipeline:
  * Sends a VAD-trimmed spoken utterance WAV to `gemini-3.5-flash-lite` ($0.30/1M audio input)
  * and extracts BOTH verbatim transcript and polished target-language translation in one pass,
- * reducing total API token spend by ~80%.
+ * with schema enforcement and automatic self-healing if a long sentence echoes source language.
  */
 export async function transcribeAndTranslateWavEco(params: {
   apiKey: string;
@@ -210,7 +332,7 @@ export async function transcribeAndTranslateWavEco(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext?: string[];
-  clientFactory?: (apiKey: string) => GoogleGenAI;
+  clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<EcoUtteranceResult> {
   const {
@@ -240,11 +362,10 @@ export async function transcribeAndTranslateWavEco(params: {
 
   const translationRule =
     targetLanguage === '繁體中文'
-      ? '將該句精準翻譯（或潤飾）為自然通順的台灣慣用繁體中文，自動濾除口語贅詞（如 um, uh, äh, ähm, 那個），並保留專業術語精確性。'
-      : `Naturally and accurately translate (or polish) the utterance into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns.`;
+      ? '必須將整段話精準翻譯為自然通順的台灣慣用繁體中文（即使長句或只切到半句也要翻成繁體中文，嚴禁直接複製德文或英文原句當作譯文），自動濾除口語贅詞（如 um, uh, äh, ähm, 那個）並保留專業術語精確性。'
+      : `Must translate the entire utterance completely into ${targetLanguage} (never copy the source language text into translation even on long or partial clauses), removing spoken filler words while preserving technical proper nouns.`;
 
-  const prompt = `請聽取這段語音，一次完成「原文逐字稿」與「${targetLanguage}翻譯」，並嚴格以 JSON 物件回覆，格式如下：
-{"verbatim": "原音逐字稿", "translation": "${targetLanguage}譯文", "language": "BCP-47語言代碼如en-US或de-DE或cmn-Hant-TW"}
+  const prompt = `請聽取這段語音，一次完成「原文逐字稿」與「${targetLanguage}翻譯」，並嚴格以 JSON 物件回覆：
 
 規則：
 1. "verbatim"：忠實保留說話者的原語言文字與專有名詞拼寫。若音訊中完全只有背景雜音、呼吸聲、咳嗽或靜音而無可辨識人聲詞彙，請務必回傳 {"verbatim": "", "translation": "", "language": ""}。
@@ -265,6 +386,25 @@ export async function transcribeAndTranslateWavEco(params: {
     ],
     config: {
       responseMimeType: 'application/json',
+      responseJsonSchema: {
+        type: 'object',
+        properties: {
+          verbatim: {
+            type: 'string',
+            description:
+              'Exact verbatim transcript in the original spoken language; empty string if silence/noise only.',
+          },
+          translation: {
+            type: 'string',
+            description: `Complete natural translation strictly in ${targetLanguage}. Never echo or leave foreign source sentences untranslated.`,
+          },
+          language: {
+            type: 'string',
+            description: 'BCP-47 language code such as de-DE, en-US, or cmn-Hant-TW.',
+          },
+        },
+        required: ['verbatim', 'translation', 'language'],
+      },
       thinkingConfig: {
         thinkingLevel: ThinkingLevel.MINIMAL,
       },
@@ -273,12 +413,59 @@ export async function transcribeAndTranslateWavEco(params: {
 
   reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
 
-  return parseEcoUtteranceJson(response.text ?? '');
+  const parsed = parseEcoUtteranceJson(response.text ?? '');
+  if (!parsed.verbatimText) {
+    return parsed;
+  }
+
+  if (
+    needsTranslationRepair(
+      parsed.verbatimText,
+      parsed.translatedText,
+      targetLanguage,
+      inputLanguage
+    )
+  ) {
+    try {
+      const repaired = await translateUtteranceFast({
+        apiKey,
+        verbatimText: parsed.verbatimText,
+        inputLanguage,
+        targetLanguage,
+        recentContext,
+        clientFactory,
+        onUsage,
+      });
+      if (
+        !needsTranslationRepair(
+          parsed.verbatimText,
+          repaired,
+          targetLanguage,
+          inputLanguage
+        )
+      ) {
+        return {
+          ...parsed,
+          translatedText: repaired,
+        };
+      }
+    } catch {
+      // Fall through to mark translationFailed so user can tap retry
+    }
+    return {
+      ...parsed,
+      translatedText: '',
+      translationFailed: true,
+    };
+  }
+
+  return parsed;
 }
 
 /**
  * Translates a single finalized utterance into polished TargetLanguage (default: 繁體中文)
  * while recording is still active, using preceding utterances for terminology consistency.
+ * Retries once with a strict prompt if the model echoes foreign source text instead of translating.
  */
 export async function translateUtteranceFast(params: {
   apiKey: string;
@@ -313,8 +500,8 @@ export async function translateUtteranceFast(params: {
 
   const langInstruction =
     targetLanguage === '繁體中文'
-      ? `請將下方「當前語音原句」${sourceClause}精準翻譯為自然、通順的台灣慣用繁體中文。若原句包含口語贅詞（如 um, uh, äh, ähm, also）請自動濾除，並精準處理學術或專業術語。只輸出結果文字，不要加任何解釋或引號。`
-      : `Translate the "Current Utterance"${sourceClause} below naturally and accurately into ${targetLanguage}, removing spoken filler words while preserving technical proper nouns. Output ONLY the translated text with no quotes or explanation.`;
+      ? `請將下方「當前語音原句」${sourceClause}完整翻譯為自然、通順的台灣慣用繁體中文。即使原句很長或只講到半句，也必須完全翻成繁體中文，嚴禁直接複製外語原文。若原句包含口語贅詞（如 um, uh, äh, ähm, also）請自動濾除，並精準處理學術或專業術語。只輸出中文譯文，不要加任何解釋或引號。`
+      : `Translate the "Current Utterance"${sourceClause} below completely and naturally into ${targetLanguage}, even if it is a long or incomplete clause. Never echo the source language untranslated; remove spoken filler words while preserving technical proper nouns. Output ONLY the ${targetLanguage} text with no quotes or explanation.`;
 
   const response = await ai.models.generateContent({
     model: FAST_TEXT_MODEL,
@@ -328,7 +515,39 @@ export async function translateUtteranceFast(params: {
 
   reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
 
-  return (response.text ?? '').trim() || verbatimText;
+  const candidate = (response.text ?? '').trim();
+  if (
+    candidate &&
+    !needsTranslationRepair(verbatimText, candidate, targetLanguage, inputLanguage)
+  ) {
+    return candidate;
+  }
+
+  const strictPrompt =
+    targetLanguage === '繁體中文'
+      ? `【強制翻譯任務】請將以下${sourceHint || '外語'}句子完整翻譯成「台灣繁體中文」，禁止保留原文不翻或輸出外語句子。即使原文只是半句或很長的從句，也必須完整翻成繁體中文，只輸出中文譯文：\n\n${verbatimText}`
+      : `STRICT TRANSLATION TASK: Translate the following text completely into ${targetLanguage}. Do NOT echo the source language even if it is a long or incomplete clause. Output ONLY the ${targetLanguage} translation:\n\n${verbatimText}`;
+
+  const retryResponse = await ai.models.generateContent({
+    model: FAST_TEXT_MODEL,
+    contents: strictPrompt,
+    config: {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    },
+  });
+
+  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(retryResponse), onUsage);
+
+  const repaired = (retryResponse.text ?? '').trim();
+  if (
+    !repaired ||
+    needsTranslationRepair(verbatimText, repaired, targetLanguage, inputLanguage)
+  ) {
+    throw new Error('無法產出有效譯文，請點擊重試');
+  }
+  return repaired;
 }
 
 /**

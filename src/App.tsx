@@ -305,13 +305,15 @@ export const App: React.FC = () => {
           if (sessionGenerationRef.current !== gen) return;
           if (!result.verbatimText) return;
 
+          const hasValidTranslation =
+            Boolean(result.translatedText) && !result.translationFailed;
           const newSegment: TranscriptSegment = {
             id: crypto.randomUUID(),
             timestampMs: startOffsetMs,
             formattedTime: formatElapsedTimestamp(startOffsetMs),
             verbatimText: result.verbatimText,
-            translatedText: result.translatedText,
-            translationStatus: 'done',
+            translatedText: hasValidTranslation ? result.translatedText : '',
+            translationStatus: hasValidTranslation ? 'done' : 'error',
             detectedLanguage: result.detectedLanguage,
           };
 
@@ -454,7 +456,7 @@ export const App: React.FC = () => {
           setPhase('RECORDING');
           if (useVad) {
             const vadGate = new LiveVadStreamGate({
-              onForwardChunk: (b64) => transcriber.sendPcmChunk(b64),
+              onForwardChunk: (b64, rms) => transcriber.sendPcmChunk(b64, rms),
               onSilencePause: () => transcriber.notifySilencePause(),
               onGateStateChange: (speaking, savedPct) => {
                 setIsVadSpeaking(speaking);
@@ -468,7 +470,7 @@ export const App: React.FC = () => {
           } else {
             setIsVadSpeaking(true);
             ringBufferRef.current.attachConsumerAndFlush((chunk) => {
-              transcriber.sendPcmChunk(chunk.base64Pcm);
+              transcriber.sendPcmChunk(chunk.base64Pcm, chunk.rms);
             });
           }
         },
@@ -641,13 +643,15 @@ export const App: React.FC = () => {
             customVocabulary: settingsRef.current.customVocabulary,
           });
           if (recovered.verbatimText) {
+            const hasValidTranslation =
+              Boolean(recovered.translatedText) && !recovered.translationFailed;
             const recoveredSeg: TranscriptSegment = {
               id: crypto.randomUUID(),
               timestampMs: 0,
               formattedTime: '00:00',
               verbatimText: recovered.verbatimText,
-              translatedText: recovered.translatedText,
-              translationStatus: 'done',
+              translatedText: hasValidTranslation ? recovered.translatedText : '',
+              translationStatus: hasValidTranslation ? 'done' : 'error',
               detectedLanguage: recovered.detectedLanguage,
             };
             segmentsRef.current = [recoveredSeg];
@@ -1286,11 +1290,13 @@ export const App: React.FC = () => {
         vadSavedPercent={vadSavedPercent}
         onChangeInputLanguage={(nextMode: InputLanguageMode) => {
           const updated: AppSettings = { ...settings, inputLanguage: nextMode };
+          settingsRef.current = updated;
           setSettings(updated);
           saveAppSettings(updated);
         }}
         onChangeTranscriptionMode={(nextMode: TranscriptionMode) => {
           const updated: AppSettings = { ...settings, transcriptionMode: nextMode };
+          settingsRef.current = updated;
           setSettings(updated);
           saveAppSettings(updated);
           if (phase === 'IDLE' && !hasContent) {
@@ -1305,6 +1311,7 @@ export const App: React.FC = () => {
         onToggleVadEnabled={() => {
           const nextVad = !settings.vadEnabled;
           const updated: AppSettings = { ...settings, vadEnabled: nextVad };
+          settingsRef.current = updated;
           setSettings(updated);
           saveAppSettings(updated);
           showToast(
@@ -1331,6 +1338,7 @@ export const App: React.FC = () => {
           isOpen={isSettingsOpen}
           settings={settings}
           onSave={(next) => {
+            settingsRef.current = next;
             setSettings(next);
             saveAppSettings(next);
             if (phase === 'IDLE' && !hasContent) {

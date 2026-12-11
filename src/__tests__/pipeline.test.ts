@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  EndSensitivity,
   ThinkingLevel,
   type GoogleGenAI,
   type LiveCallbacks,
@@ -13,6 +14,7 @@ import {
 } from '../services/audioCapture';
 import {
   FAST_TEXT_MODEL,
+  needsTranslationRepair,
   ParallelTranslationQueue,
   parseEcoUtteranceJson,
   streamFollowUpAnswer,
@@ -637,5 +639,255 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     expect(res.verbatimText).toBe('Quota saver cuts cost by eighty percent.');
     expect(res.translatedText).toBe('省額度模式可降低八成費用。');
     expect(res.detectedLanguage).toBe('en-US');
+  });
+
+  it('parseEcoUtteranceJson never echoes German source text when translation is missing or JSON is truncated', () => {
+    expect(
+      parseEcoUtteranceJson('{"verbatim": "Das ist ein sehr langer deutscher Satz", "translation": ""}')
+    ).toEqual({
+      verbatimText: 'Das ist ein sehr langer deutscher Satz',
+      translatedText: '',
+    });
+
+    const truncated = parseEcoUtteranceJson(
+      '{"verbatim": "Wenn wir die Architektur auf lange Sicht skalieren wollen", "translation": "如果我們想要長期'
+    );
+    expect(truncated).toEqual({
+      verbatimText: 'Wenn wir die Architektur auf lange Sicht skalieren wollen',
+      translatedText: '',
+    });
+
+    expect(parseEcoUtteranceJson('{"verbatim": "broken')).toEqual({
+      verbatimText: '',
+      translatedText: '',
+    });
+  });
+
+  it('needsTranslationRepair catches German/English echo while allowing valid Chinese with Latin tech terms', () => {
+    const germanSentence =
+      'Wenn wir über die Skalierung der verteilten Systeme sprechen müssen wir die Latenz beachten';
+    expect(
+      needsTranslationRepair(germanSentence, germanSentence, '繁體中文', 'de-DE')
+    ).toBe(true);
+    expect(
+      needsTranslationRepair(
+        germanSentence,
+        `對 ${germanSentence}`,
+        '繁體中文',
+        'de-DE'
+      )
+    ).toBe(true);
+    expect(needsTranslationRepair(germanSentence, '', '繁體中文', 'de-DE')).toBe(true);
+    expect(
+      needsTranslationRepair(
+        'Wir nutzen Kubernetes in der Produktion.',
+        '我們在正式環境中使用 Kubernetes。',
+        '繁體中文',
+        'de-DE'
+      )
+    ).toBe(false);
+    expect(needsTranslationRepair('OKR', 'OKR', '繁體中文', 'en-US')).toBe(false);
+  });
+
+  it('transcribeAndTranslateWavEco self-heals when a long German utterance echoes German, and sets translationFailed if repair fails', async () => {
+    const germanLong =
+      'Das ist ein sehr langer deutscher Satz ohne Pause, den wir zuverlässig ins Chinesische übersetzen müssen.';
+    let attempt = 0;
+    const healingClient = {
+      models: {
+        generateContent: async () => {
+          attempt++;
+          if (attempt === 1) {
+            return {
+              text: JSON.stringify({
+                verbatim: germanLong,
+                translation: germanLong,
+                language: 'de-DE',
+              }),
+            };
+          }
+          return {
+            text: '這是一個沒有停頓的長德語句子，我們必須可靠地將它翻譯成繁體中文。',
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const healed = await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: encodePcmChunksToWavBase64([new Int16Array(160)], 16000),
+      inputLanguage: 'de-DE',
+      targetLanguage: '繁體中文',
+      clientFactory: () => healingClient,
+    });
+    expect(attempt).toBe(2);
+    expect(healed.verbatimText).toBe(germanLong);
+    expect(healed.translatedText).toBe(
+      '這是一個沒有停頓的長德語句子，我們必須可靠地將它翻譯成繁體中文。'
+    );
+    expect(healed.translationFailed).toBeUndefined();
+
+    // When all retries fail to produce Chinese, translationFailed must be true (never output German as translation)
+    let failCalls = 0;
+    const failingClient = {
+      models: {
+        generateContent: async () => {
+          failCalls++;
+          if (failCalls === 1) {
+            return {
+              text: JSON.stringify({
+                verbatim: germanLong,
+                translation: germanLong,
+                language: 'de-DE',
+              }),
+            };
+          }
+          return { text: germanLong };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const failed = await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: encodePcmChunksToWavBase64([new Int16Array(160)], 16000),
+      inputLanguage: 'de-DE',
+      targetLanguage: '繁體中文',
+      clientFactory: () => failingClient,
+    });
+    expect(failCalls).toBe(3); // 1 eco call + 1 translateUtteranceFast + 1 strict retry
+    expect(failed.verbatimText).toBe(germanLong);
+    expect(failed.translatedText).toBe('');
+    expect(failed.translationFailed).toBe(true);
+  });
+
+  it('translateUtteranceFast retries once with strict prompt when first response echoes German', async () => {
+    const germanClause = 'Obwohl die Präsentation sehr schnell gesprochen wurde und kaum Pausen hatte';
+    let calls = 0;
+    const retryMock = {
+      models: {
+        generateContent: async () => {
+          calls++;
+          return {
+            text:
+              calls === 1
+                ? germanClause
+                : '儘管簡報語速非常快而且幾乎沒有停頓',
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const translated = await translateUtteranceFast({
+      apiKey: 'test-key',
+      verbatimText: germanClause,
+      inputLanguage: 'de-DE',
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      clientFactory: () => retryMock,
+    });
+    expect(calls).toBe(2);
+    expect(translated).toBe('儘管簡報語速非常快而且幾乎沒有停頓');
+  });
+
+  it('EcoVadSegmenter cuts continuous non-stop German speech under 10s (soft=6.5s, hard=9.5s defaults)', () => {
+    const emitted: Array<{ wavBase64: string; startOffsetMs: number; durationMs: number }> = [];
+    const sampleChunk = new Int16Array(1600);
+    const segmenter = new EcoVadSegmenter({
+      onUtteranceWav: (u) => emitted.push(u),
+    });
+
+    // 9.6s continuous non-stop speech -> must hit default 9.5s (95 chunks) hard ceiling
+    for (let i = 1; i <= 96; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.22 }, i * 100);
+    }
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].durationMs).toBe(9500);
+  });
+
+  it('GeminiLiveTranscriber configures END_SENSITIVITY_HIGH (450ms) and triggers 5-8.5s cadence flush with zero-drop hold buffer', async () => {
+    let capturedConfig: Record<string, unknown> | undefined;
+    let capturedCb: LiveCallbacks | undefined;
+    const sentInputs: Array<Record<string, unknown>> = [];
+
+    const mockClient = {
+      live: {
+        connect: async (params: {
+          config: Record<string, unknown>;
+          callbacks: LiveCallbacks;
+        }) => {
+          capturedConfig = params.config;
+          capturedCb = params.callbacks;
+          const session = {
+            setupComplete: { sessionId: 'cadence-sess' },
+            sendRealtimeInput: (payload: Record<string, unknown>) => {
+              sentInputs.push(payload);
+            },
+            close: () => {},
+          } as unknown as Session;
+          params.callbacks.onmessage({
+            setupComplete: { sessionId: 'cadence-sess' },
+          } as unknown as LiveServerMessage);
+          return session;
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      languageCodes: ['de-DE'],
+      softPunctuationFlushMs: 50,
+      softBreathFlushMs: 70,
+      hardUtteranceFlushMs: 120,
+      cadenceHoldMs: 60,
+      cadenceCooldownMs: 30,
+      clientFactory: () => mockClient,
+      callbacks: {
+        onSetupReady: () => {},
+        onInterimTranscript: () => {},
+        onFinalSegment: () => {},
+        onError: () => {},
+      },
+    });
+
+    await transcriber.connect();
+
+    const realtimeCfg = capturedConfig?.['realtimeInputConfig'] as
+      | {
+          automaticActivityDetection?: {
+            endOfSpeechSensitivity?: unknown;
+            silenceDurationMs?: number;
+          };
+        }
+      | undefined;
+    expect(realtimeCfg?.automaticActivityDetection?.endOfSpeechSensitivity).toBe(
+      EndSensitivity.END_SENSITIVITY_HIGH
+    );
+    expect(realtimeCfg?.automaticActivityDetection?.silenceDurationMs).toBe(450);
+
+    // Simulate speech onset + interim sentence punctuation past softPunctuationFlushMs
+    transcriber.sendPcmChunk('P1', 0.25);
+    await new Promise((r) => setTimeout(r, 65));
+    capturedCb?.onmessage({
+      serverContent: {
+        interimInputTranscription: {
+          text: 'Wir starten jetzt mit der Auswertung.',
+        },
+      },
+    } as unknown as LiveServerMessage);
+
+    // Must have flushed audioStreamEnd: true immediately without losing next chunk during hold
+    expect(sentInputs).toContainEqual({ audioStreamEnd: true });
+    transcriber.sendPcmChunk('HELD-CHUNK', 0.25);
+    expect(sentInputs.some((p) => (p.audio as { data?: string } | undefined)?.data === 'HELD-CHUNK')).toBe(
+      false
+    );
+
+    // Hold window drains HELD-CHUNK cleanly
+    await new Promise((r) => setTimeout(r, 85));
+    expect(sentInputs.some((p) => (p.audio as { data?: string } | undefined)?.data === 'HELD-CHUNK')).toBe(
+      true
+    );
+
+    transcriber.close();
   });
 });

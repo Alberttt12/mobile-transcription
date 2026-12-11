@@ -1,5 +1,6 @@
 import {
   AudioTranscriptionConfigMode,
+  EndSensitivity,
   GoogleGenAI,
   type LiveServerMessage,
   Modality,
@@ -28,6 +29,16 @@ export interface LiveTranscriberOptions {
   rotateIntervalMs?: number;
   /** Override final flush max wait timeout (ms) for testing */
   finalFlushMaxWaitMs?: number;
+  /** Soft punctuation cadence flush threshold (ms, default: 5000) */
+  softPunctuationFlushMs?: number;
+  /** Soft micro-breath cadence flush threshold (ms, default: 5500) */
+  softBreathFlushMs?: number;
+  /** Hard continuous speech cadence flush threshold (ms, default: 8500) */
+  hardUtteranceFlushMs?: number;
+  /** Brief audio hold window after cadence audioStreamEnd (ms, default: 150) */
+  cadenceHoldMs?: number;
+  /** Cooldown between consecutive cadence flushes (ms, default: 2000) */
+  cadenceCooldownMs?: number;
 }
 
 interface RawTranscriptionWire {
@@ -204,6 +215,13 @@ export class LiveSocketUsageTracker {
   }
 }
 
+const DEFAULT_SOFT_PUNCTUATION_FLUSH_MS = 5000;
+const DEFAULT_SOFT_BREATH_FLUSH_MS = 5500;
+const DEFAULT_HARD_UTTERANCE_FLUSH_MS = 8500;
+const DEFAULT_CADENCE_HOLD_MS = 150;
+const DEFAULT_CADENCE_COOLDOWN_MS = 2000;
+const SENTENCE_END_REGEX = /[.!?。？！]["'”’」』]?\s*$/;
+
 export class GeminiLiveTranscriber {
   private readonly ai: GoogleGenAI;
   private readonly languageCodes: string[];
@@ -211,6 +229,11 @@ export class GeminiLiveTranscriber {
   private readonly callbacks: LiveTranscriberCallbacks;
   private readonly rotateIntervalMs: number;
   private readonly finalFlushMaxWaitMs: number;
+  private readonly softPunctuationFlushMs: number;
+  private readonly softBreathFlushMs: number;
+  private readonly hardUtteranceFlushMs: number;
+  private readonly cadenceHoldMs: number;
+  private readonly cadenceCooldownMs: number;
 
   private activeSession: Session | null = null;
   private activeUsageTracker: LiveSocketUsageTracker | null = null;
@@ -220,6 +243,15 @@ export class GeminiLiveTranscriber {
   private latestInterimText = '';
   private rotationTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRotationChunks: string[] = [];
+
+  private utteranceStartAtMs: number | null = null;
+  private activeSpeechChunks = 0;
+  private breathDipChunks = 0;
+  private speechPeakEmaRms = 0.12;
+  private lastCadenceFlushAtMs = 0;
+  private isCadenceHolding = false;
+  private pendingCadenceChunks: string[] = [];
+  private cadenceHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   private flushSignalCallback: (() => void) | null = null;
 
@@ -243,6 +275,15 @@ export class GeminiLiveTranscriber {
     this.rotateIntervalMs = options.rotateIntervalMs ?? DEFAULT_ROTATE_INTERVAL_MS;
     this.finalFlushMaxWaitMs =
       options.finalFlushMaxWaitMs ?? DEFAULT_FINAL_FLUSH_MAX_WAIT_MS;
+    this.softPunctuationFlushMs =
+      options.softPunctuationFlushMs ?? DEFAULT_SOFT_PUNCTUATION_FLUSH_MS;
+    this.softBreathFlushMs =
+      options.softBreathFlushMs ?? DEFAULT_SOFT_BREATH_FLUSH_MS;
+    this.hardUtteranceFlushMs =
+      options.hardUtteranceFlushMs ?? DEFAULT_HARD_UTTERANCE_FLUSH_MS;
+    this.cadenceHoldMs = options.cadenceHoldMs ?? DEFAULT_CADENCE_HOLD_MS;
+    this.cadenceCooldownMs =
+      options.cadenceCooldownMs ?? DEFAULT_CADENCE_COOLDOWN_MS;
   }
 
   /**
@@ -295,6 +336,12 @@ export class GeminiLiveTranscriber {
             model: LIVE_TRANSCRIBE_MODEL,
             config: {
               responseModalities: [Modality.TEXT],
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                  silenceDurationMs: 450,
+                },
+              },
               inputAudioTranscription: {
                 mode: AudioTranscriptionConfigMode.VERBATIM,
                 ...(this.languageCodes.length > 0
@@ -391,7 +438,12 @@ export class GeminiLiveTranscriber {
       const interim = interimObj.text.trim();
       if (interim) {
         this.latestInterimText = interim;
+        const now = Date.now();
+        if (this.utteranceStartAtMs === null) {
+          this.utteranceStartAtMs = now;
+        }
         this.callbacks.onInterimTranscript(interim);
+        this.maybeTriggerCadenceFlush(now);
       }
     }
 
@@ -399,6 +451,8 @@ export class GeminiLiveTranscriber {
     if (finalObj?.text !== undefined) {
       const finalized = finalObj.text.trim();
       this.latestInterimText = '';
+      this.resetUtteranceCadence();
+      this.releaseCadenceHold();
       this.callbacks.onInterimTranscript('');
       if (finalized) {
         socketTracker.recordFinalTranscript(finalized);
@@ -438,6 +492,19 @@ export class GeminiLiveTranscriber {
     this.isRotating = true;
     this.callbacks.onStatusNotice?.(notice);
 
+    if (this.cadenceHoldTimer) {
+      clearTimeout(this.cadenceHoldTimer);
+      this.cadenceHoldTimer = null;
+    }
+    this.isCadenceHolding = false;
+    while (this.pendingCadenceChunks.length > 0) {
+      const held = this.pendingCadenceChunks.shift();
+      if (held && this.pendingRotationChunks.length < 60) {
+        this.pendingRotationChunks.push(held);
+      }
+    }
+    this.resetUtteranceCadence();
+
     const retiringSession = this.activeSession;
     const retiringTracker = this.activeUsageTracker;
     try {
@@ -450,7 +517,7 @@ export class GeminiLiveTranscriber {
       while (this.pendingRotationChunks.length > 0) {
         const buffered = this.pendingRotationChunks.shift();
         if (buffered) {
-          this.sendPcmChunk(buffered);
+          this.writeAudioChunk(buffered);
         }
       }
 
@@ -485,12 +552,7 @@ export class GeminiLiveTranscriber {
     }
   }
 
-  /**
-   * Streams a 100ms 16kHz 16-bit mono PCM chunk over the active WebSocket.
-   */
-  sendPcmChunk(base64Pcm: string): void {
-    if (this.isStopping) return;
-
+  private writeAudioChunk(base64Pcm: string): void {
     if (!this.activeSession || !this.isActiveSetupComplete) {
       if (this.pendingRotationChunks.length < 60) {
         this.pendingRotationChunks.push(base64Pcm);
@@ -513,12 +575,146 @@ export class GeminiLiveTranscriber {
     }
   }
 
+  private resetUtteranceCadence(): void {
+    this.utteranceStartAtMs = null;
+    this.activeSpeechChunks = 0;
+    this.breathDipChunks = 0;
+  }
+
+  private releaseCadenceHold(): void {
+    if (this.cadenceHoldTimer) {
+      clearTimeout(this.cadenceHoldTimer);
+      this.cadenceHoldTimer = null;
+    }
+    this.isCadenceHolding = false;
+    while (this.pendingCadenceChunks.length > 0) {
+      const buffered = this.pendingCadenceChunks.shift();
+      if (buffered) {
+        this.writeAudioChunk(buffered);
+      }
+    }
+  }
+
+  private maybeTriggerCadenceFlush(now: number): void {
+    if (
+      this.utteranceStartAtMs === null ||
+      this.isStopping ||
+      this.isRotating ||
+      this.isCadenceHolding ||
+      !this.activeSession ||
+      !this.isActiveSetupComplete
+    ) {
+      return;
+    }
+
+    if (
+      this.breathDipChunks >= 10 &&
+      this.activeSpeechChunks < 5 &&
+      this.latestInterimText.length === 0
+    ) {
+      this.resetUtteranceCadence();
+      return;
+    }
+
+    if (now - this.lastCadenceFlushAtMs < this.cadenceCooldownMs) {
+      return;
+    }
+
+    if (this.latestInterimText.length === 0 && this.activeSpeechChunks < 15) {
+      return;
+    }
+
+    const elapsed = now - this.utteranceStartAtMs;
+    const hitSentenceBoundary =
+      elapsed >= this.softPunctuationFlushMs &&
+      this.latestInterimText.length >= 20 &&
+      SENTENCE_END_REGEX.test(this.latestInterimText);
+    const hitMicroBreath =
+      elapsed >= this.softBreathFlushMs && this.breathDipChunks >= 2;
+    const hitHardCap = elapsed >= this.hardUtteranceFlushMs;
+
+    if (hitSentenceBoundary || hitMicroBreath || hitHardCap) {
+      this.triggerCadenceFlush(now);
+    }
+  }
+
+  private triggerCadenceFlush(now: number): void {
+    if (!this.activeSession || !this.isActiveSetupComplete) return;
+    try {
+      this.activeSession.sendRealtimeInput({ audioStreamEnd: true });
+    } catch {
+      return;
+    }
+
+    this.lastCadenceFlushAtMs = now;
+    this.resetUtteranceCadence();
+
+    if (this.cadenceHoldMs > 0) {
+      this.isCadenceHolding = true;
+      if (this.cadenceHoldTimer) {
+        clearTimeout(this.cadenceHoldTimer);
+      }
+      this.cadenceHoldTimer = setTimeout(() => {
+        this.releaseCadenceHold();
+      }, this.cadenceHoldMs);
+    }
+  }
+
   /**
-   * Called by client-side VAD when an utterance pause (800ms silence) is detected.
+   * Streams a 100ms 16kHz 16-bit mono PCM chunk over the active WebSocket,
+   * tracking continuous speech cadence to trigger a 5-8.5s segment finalization flush.
+   */
+  sendPcmChunk(base64Pcm: string, rms?: number): void {
+    if (this.isStopping) return;
+
+    if (this.isCadenceHolding) {
+      if (this.pendingCadenceChunks.length < 40) {
+        this.pendingCadenceChunks.push(base64Pcm);
+      }
+      return;
+    }
+
+    this.writeAudioChunk(base64Pcm);
+
+    const now = Date.now();
+    if (rms !== undefined) {
+      if (this.utteranceStartAtMs === null) {
+        if (rms >= 0.03) {
+          this.utteranceStartAtMs = now;
+          this.activeSpeechChunks = 1;
+          this.breathDipChunks = 0;
+          this.speechPeakEmaRms = Math.max(0.08, rms);
+        }
+      } else {
+        const breathCutoff = Math.max(
+          0.032,
+          Math.min(0.14, this.speechPeakEmaRms * 0.35)
+        );
+        if (rms >= breathCutoff) {
+          this.activeSpeechChunks++;
+          this.breathDipChunks = 0;
+          if (rms >= 0.04) {
+            this.speechPeakEmaRms = this.speechPeakEmaRms * 0.9 + rms * 0.1;
+          }
+        } else {
+          this.breathDipChunks++;
+        }
+      }
+    }
+
+    this.maybeTriggerCadenceFlush(now);
+  }
+
+  /**
+   * Called by client-side VAD when an utterance pause (500ms silence) is detected.
    * Flushes server-side transcription immediately while keeping the Live WebSocket open
    * with zero audio token spend during the subsequent silent interval.
    */
   notifySilencePause(): void {
+    this.releaseCadenceHold();
+    this.lastCadenceFlushAtMs = Date.now();
+    this.resetUtteranceCadence();
+
     if (
       this.isStopping ||
       this.isRotating ||
@@ -536,11 +732,14 @@ export class GeminiLiveTranscriber {
 
   /**
    * Triggered when the user taps Stop:
-   * 1. Sends audioStreamEnd: true to bypass the 800ms VAD silence wait.
-   * 2. Settles 180ms after the final inputTranscription arrives (or max finalFlushMaxWaitMs on silent tail).
-   * 3. Promotes any uncommitted interim hypothesis so trailing words are preserved.
+   * 1. Flushes any buffered cadence-hold audio so trailing syllables are never dropped.
+   * 2. Sends audioStreamEnd: true to finalize the server transcript immediately.
+   * 3. Settles 180ms after the final inputTranscription arrives (or max finalFlushMaxWaitMs on silent tail).
+   * 4. Promotes any uncommitted interim hypothesis so trailing words are preserved.
    */
   async stopAndFlush(): Promise<void> {
+    this.releaseCadenceHold();
+    this.resetUtteranceCadence();
     this.isStopping = true;
     if (this.rotationTimer) {
       clearTimeout(this.rotationTimer);
@@ -595,6 +794,13 @@ export class GeminiLiveTranscriber {
   close(): void {
     this.isStopping = true;
     this.isActiveSetupComplete = false;
+    if (this.cadenceHoldTimer) {
+      clearTimeout(this.cadenceHoldTimer);
+      this.cadenceHoldTimer = null;
+    }
+    this.isCadenceHolding = false;
+    this.pendingCadenceChunks = [];
+    this.resetUtteranceCadence();
     if (this.rotationTimer) {
       clearTimeout(this.rotationTimer);
       this.rotationTimer = null;

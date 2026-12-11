@@ -39,11 +39,11 @@ class AdaptiveThresholdTracker {
 export interface LiveVadStreamGateOptions {
   /** Number of 100ms chunks buffered prior to speech onset (default: 4 = 400ms) */
   preRollChunks?: number;
-  /** Number of consecutive 100ms silent chunks before pausing stream (default: 8 = 800ms) */
+  /** Number of consecutive 100ms silent chunks before pausing stream (default: 5 = 500ms) */
   hangoverChunks?: number;
   /** Minimum RMS threshold to trigger speech onset (default: 0.03) */
   minOnsetRms?: number;
-  onForwardChunk: (base64Pcm: string) => void;
+  onForwardChunk: (base64Pcm: string, rms: number) => void;
   onSilencePause: () => void;
   onGateStateChange?: (isSpeaking: boolean, savedPercent: number) => void;
 }
@@ -52,17 +52,17 @@ export interface LiveVadStreamGateOptions {
  * Client-side adaptive VAD gate for Gemini 3.5 Transcribe Live mode.
  * Preserves 100% character-by-character live streaming during speech (with 400ms pre-roll
  * so opening consonants are never clipped) while dropping silent intervals and proactively
- * flushing server VAD on 800ms pauses.
+ * flushing server VAD on 500ms pauses.
  */
 export class LiveVadStreamGate {
   private readonly preRollMax: number;
   private readonly hangoverMax: number;
   private readonly tracker: AdaptiveThresholdTracker;
-  private readonly onForwardChunk: (base64Pcm: string) => void;
+  private readonly onForwardChunk: (base64Pcm: string, rms: number) => void;
   private readonly onSilencePause: () => void;
   private readonly onGateStateChange?: (isSpeaking: boolean, savedPercent: number) => void;
 
-  private preRollBuffer: string[] = [];
+  private preRollBuffer: Array<{ base64Pcm: string; rms: number }> = [];
   private isSpeaking = false;
   private trailingSilenceChunks = 0;
   private totalChunks = 0;
@@ -70,7 +70,7 @@ export class LiveVadStreamGate {
 
   constructor(options: LiveVadStreamGateOptions) {
     this.preRollMax = options.preRollChunks ?? 4;
-    this.hangoverMax = options.hangoverChunks ?? 8;
+    this.hangoverMax = options.hangoverChunks ?? 5;
     this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.03);
     this.onForwardChunk = options.onForwardChunk;
     this.onSilencePause = options.onSilencePause;
@@ -82,7 +82,7 @@ export class LiveVadStreamGate {
 
     if (this.isSpeaking) {
       this.forwardedChunks++;
-      this.onForwardChunk(chunk.base64Pcm);
+      this.onForwardChunk(chunk.base64Pcm, chunk.rms);
 
       if (chunk.rms >= this.tracker.sustainThreshold) {
         this.trailingSilenceChunks = 0;
@@ -107,12 +107,12 @@ export class LiveVadStreamGate {
         const pre = this.preRollBuffer.shift();
         if (pre !== undefined) {
           this.forwardedChunks++;
-          this.onForwardChunk(pre);
+          this.onForwardChunk(pre.base64Pcm, pre.rms);
         }
       }
 
       this.forwardedChunks++;
-      this.onForwardChunk(chunk.base64Pcm);
+      this.onForwardChunk(chunk.base64Pcm, chunk.rms);
       this.onGateStateChange?.(true, this.getSavedPercent());
     } else {
       this.tracker.updateAmbientFloor(chunk.rms);
@@ -120,7 +120,7 @@ export class LiveVadStreamGate {
         if (this.preRollBuffer.length >= this.preRollMax) {
           this.preRollBuffer.shift();
         }
-        this.preRollBuffer.push(chunk.base64Pcm);
+        this.preRollBuffer.push({ base64Pcm: chunk.base64Pcm, rms: chunk.rms });
       }
       if (this.totalChunks % 8 === 0) {
         this.onGateStateChange?.(false, this.getSavedPercent());
@@ -164,11 +164,11 @@ export interface EcoUtteranceAudio {
 export interface EcoVadSegmenterOptions {
   /** Pre-roll chunks kept before speech onset (default: 4 = 400ms) */
   preRollChunks?: number;
-  /** Consecutive silent chunks to cut a finished sentence (default: 7 = 700ms) */
+  /** Consecutive silent chunks to cut a finished sentence (default: 6 = 600ms) */
   pauseCutChunks?: number;
-  /** Soft max chunks to cut at a 200ms micro-breath (default: 100 = 10.0s) */
+  /** Soft max chunks to cut at a 200ms micro-breath (default: 65 = 6.5s) */
   softMaxChunks?: number;
-  /** Hard max chunks for non-stop speech without breath pauses (default: 140 = 14.0s) */
+  /** Hard max chunks for non-stop speech without breath pauses (default: 95 = 9.5s) */
   hardMaxChunks?: number;
   /** Minimum active voice chunks required to emit an utterance (default: 2 = 200ms, filters isolated clicks) */
   minSpeechActiveChunks?: number;
@@ -180,8 +180,8 @@ export interface EcoVadSegmenterOptions {
 
 /**
  * Local VAD sentence segmenter for Quota-Saver ("超省額度") mode.
- * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (or 10-14s breath boundaries)
- * while discarding 100% of silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate in a single call.
+ * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (600ms) or 6.5-9.5s breath boundaries
+ * while discarding 100% of silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate reliably in a single call.
  */
 export class EcoVadSegmenter {
   private readonly preRollMax: number;
@@ -204,9 +204,9 @@ export class EcoVadSegmenter {
 
   constructor(options: EcoVadSegmenterOptions) {
     this.preRollMax = options.preRollChunks ?? 4;
-    this.pauseCutMax = options.pauseCutChunks ?? 7;
-    this.softMaxChunks = options.softMaxChunks ?? 100;
-    this.hardMaxChunks = options.hardMaxChunks ?? 140;
+    this.pauseCutMax = options.pauseCutChunks ?? 6;
+    this.softMaxChunks = options.softMaxChunks ?? 65;
+    this.hardMaxChunks = options.hardMaxChunks ?? 95;
     this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 2;
     this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.03);
     this.onUtteranceWav = options.onUtteranceWav;
@@ -249,7 +249,7 @@ export class EcoVadSegmenter {
       this.trailingSilenceChunks++;
     }
 
-    // 1. Natural sentence pause (700ms silence)
+    // 1. Natural sentence pause (600ms silence)
     if (this.trailingSilenceChunks >= this.pauseCutMax) {
       const excessSilence = Math.max(0, this.trailingSilenceChunks - 2);
       const trimmed =
@@ -269,7 +269,7 @@ export class EcoVadSegmenter {
       return;
     }
 
-    // 2. Soft breath cut on long continuous speech (>= 10s with >= 200ms micro-pause)
+    // 2. Soft breath cut on long continuous speech (>= 6.5s with >= 200ms micro-pause)
     if (
       this.utteranceChunks.length >= this.softMaxChunks &&
       this.trailingSilenceChunks >= 2
@@ -285,7 +285,7 @@ export class EcoVadSegmenter {
       return;
     }
 
-    // 3. Hard ceiling for rapid non-stop speech (>= 14s with zero pause): keep 200ms overlap
+    // 3. Hard ceiling for rapid non-stop speech (>= 9.5s with zero pause): keep 200ms overlap
     if (this.utteranceChunks.length >= this.hardMaxChunks) {
       const overlap = this.utteranceChunks.slice(-2);
       this.emitSegment(this.utteranceChunks, this.utteranceStartOffsetMs);
