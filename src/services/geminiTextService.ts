@@ -683,6 +683,52 @@ export class ParallelTranslationQueue {
   }
 }
 
+function isTransientError(err: unknown): boolean {
+  const e = err as { status?: unknown; code?: unknown; message?: unknown };
+  const code = Number(e?.status ?? e?.code);
+  if ([429, 500, 502, 503, 504].includes(code)) return true;
+  const msg = String(e?.message ?? err);
+  return /\b(429|500|502|503|504)\b|UNAVAILABLE|high demand|overloaded/i.test(msg);
+}
+
+/**
+ * Opens a streaming generation, retrying transient overload errors (503/429...)
+ * with exponential backoff, then falling back to FAST_TEXT_MODEL.
+ */
+async function openStreamWithRetry(
+  ai: GoogleGenAI,
+  contents: string
+): Promise<{
+  stream: Awaited<ReturnType<GoogleGenAI['models']['generateContentStream']>>;
+  model: TrackedModelId;
+}> {
+  const attempts: TrackedModelId[] = [
+    SUMMARY_AND_QA_MODEL,
+    SUMMARY_AND_QA_MODEL,
+    SUMMARY_AND_QA_MODEL,
+    FAST_TEXT_MODEL,
+    FAST_TEXT_MODEL,
+  ];
+  let lastErr: unknown;
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      const stream = await ai.models.generateContentStream({
+        model: attempts[i],
+        contents,
+        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+      });
+      return { stream, model: attempts[i] };
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientError(err)) throw err;
+      if (i < attempts.length - 1) {
+        await new Promise((r) => setTimeout(r, 800 * 2 ** Math.min(i, 3)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export const SUMMARY_PROMPT = `請以「台灣繁體中文」輸出極精煉、好讀的錄音重點總結，嚴格使用以下三個 Markdown 標題，且所有內容皆以條列式（- ）呈現（請勿標註任何時間戳記）：
 ### 💡 主要重點
 （以精煉條列式列出這段錄音最核心的 3～5 個主要重點與結論）
@@ -717,15 +763,14 @@ export async function streamStructuredSummary(params: {
   const ai = clientFactory(apiKey);
   const transcriptBody = segments.map((s) => s.verbatimText).join('\n');
 
-  const stream = await ai.models.generateContentStream({
-    model: SUMMARY_AND_QA_MODEL,
-    contents: `${SUMMARY_PROMPT}\n\n---\n錄音逐字稿原文：\n${transcriptBody}`,
-    config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
-      },
-    },
-  });
+  const { stream, model: usedModel } = await openStreamWithRetry(
+    ai,
+    `${SUMMARY_PROMPT}
+
+---
+錄音逐字稿原文：
+${transcriptBody}`
+  );
 
   let accumulated = '';
   let latestUsage: unknown;
@@ -743,7 +788,7 @@ export async function streamStructuredSummary(params: {
     }
   } finally {
     if (latestUsage) {
-      reportUsageMetadata(SUMMARY_AND_QA_MODEL, latestUsage, onUsage);
+      reportUsageMetadata(usedModel, latestUsage, onUsage);
     }
   }
 
@@ -807,15 +852,10 @@ ${transcriptText}
 ${historyText}
 使用者問題：${question}`;
 
-  const stream = await ai.models.generateContentStream({
-    model: SUMMARY_AND_QA_MODEL,
-    contents: prompt,
-    config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
-      },
-    },
-  });
+  const { stream, model: usedModel } = await openStreamWithRetry(
+    ai,
+    prompt
+  );
 
   let accumulated = '';
   let latestUsage: unknown;
@@ -833,7 +873,7 @@ ${historyText}
     }
   } finally {
     if (latestUsage) {
-      reportUsageMetadata(SUMMARY_AND_QA_MODEL, latestUsage, onUsage);
+      reportUsageMetadata(usedModel, latestUsage, onUsage);
     }
   }
 
