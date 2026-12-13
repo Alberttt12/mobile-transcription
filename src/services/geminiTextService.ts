@@ -1,14 +1,16 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { AudioTranscriptionConfigMode, GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   ChatMessage,
   InputLanguageMode,
   TargetLanguage,
   TranscriptSegment,
 } from '../types/recording';
+import { resolveBcp47LanguageCodes } from '../types/recording';
 import type { ApiTokenUsageDelta, TrackedModelId } from '../types/usage';
 import { extractGenerateContentUsage, usageMonitor } from './usageMonitor';
 
 export const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
+export const BATCH_TRANSCRIBE_MODEL = 'gemini-transcribe-1' as const;
 export const SUMMARY_AND_QA_MODEL = 'gemini-4-hydrogen';
 
 export type GenAIClientFactory = (apiKey: string) => GoogleGenAI;
@@ -113,35 +115,48 @@ export async function transcribeWavFallbackFast(params: {
     onUsage,
   } = params;
   const ai = clientFactory(apiKey);
-  const langHintStr = describeSourceLanguageHint(inputLanguage);
-  const langHint = langHintStr ? `\n主要語音語言：${langHintStr}。` : '';
-  const vocabHint = customVocabulary?.trim()
-    ? `\n專有名詞提示：${customVocabulary.trim()}`
-    : '';
+  const languageCodes = inputLanguage ? resolveBcp47LanguageCodes(inputLanguage) : [];
+  const vocabTerms = parseCustomVocabularyTerms(customVocabulary);
 
   const response = await ai.models.generateContent({
-    model: FAST_TEXT_MODEL,
-    contents: [
-      {
-        inlineData: {
-          mimeType: 'audio/wav',
-          data: wavBase64,
-        },
-      },
-      {
-        text: `請將這段語音忠實轉為逐字稿（保留原語言拼寫，不要翻譯、不要加標題或說明；若完全只有背景雜音無任何人聲，請只回覆空白字串）。${langHint}${vocabHint}`,
-      },
-    ],
+    model: BATCH_TRANSCRIBE_MODEL,
+    contents: [{ inlineData: { mimeType: 'audio/wav', data: wavBase64 } }],
     config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
+      audioTranscriptionConfig: {
+        mode: AudioTranscriptionConfigMode.VERBATIM,
+        ...(languageCodes.length ? { languageCodes } : {}),
+        ...(vocabTerms.length ? { customVocabulary: vocabTerms } : {}),
       },
     },
   });
 
-  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
+  reportUsageMetadata(BATCH_TRANSCRIBE_MODEL, getRawUsageMetadata(response), onUsage);
 
-  return (response.text ?? '').trim();
+  return extractAudioTranscriptionText(response);
+}
+
+export function parseCustomVocabularyTerms(raw?: string, maxTerms = 1000): string[] {
+  return (raw ?? '')
+    .split(/[,，\n]/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, maxTerms);
+}
+
+export function extractAudioTranscriptionText(response: unknown): string {
+  const r = response as {
+    text?: string;
+    candidates?: Array<{ content?: { parts?: Array<Record<string, any>> } }>;
+  };
+  const parts = r?.candidates?.[0]?.content?.parts ?? [];
+  const texts: string[] = [];
+  for (const part of parts) {
+    const candidates = [part?.audioTranscription?.text, part?.audio_transcription?.text, part?.text];
+    const hit = candidates.find((c) => typeof c === 'string' && c.trim());
+    if (hit) texts.push((hit as string).trim());
+  }
+  if (texts.length) return texts.join(' ');
+  return (r?.text ?? '').trim();
 }
 
 export interface EcoUtteranceResult {

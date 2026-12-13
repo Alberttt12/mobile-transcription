@@ -55,7 +55,7 @@ export interface LiveVadStreamGateOptions {
 }
 
 /**
- * Client-side adaptive VAD gate for Gemini 3.5 Transcribe Live mode.
+ * Client-side adaptive VAD gate for Gemini Transcribe Live 1 mode.
  * Preserves 100% character-by-character live streaming during speech (with 600ms pre-roll
  * so opening consonants are never clipped) while dropping silent intervals and proactively
  * flushing server VAD on 700ms pauses.

@@ -17,7 +17,7 @@ import {
 import type {
   ModelPricingMap,
   ModelPricingRate,
-  TrackedModelId,
+  ActiveTrackedModelId,
   UsagePeriodKey,
   UsageSnapshot,
 } from '../types/usage';
@@ -29,14 +29,14 @@ interface UsageMonitorModalProps {
   onClose: () => void;
   onUpdateMonthlyBudget: (usd: number) => void;
   onUpdateModelPricing: (
-    model: TrackedModelId,
+    model: ActiveTrackedModelId,
     partial: Partial<ModelPricingRate>
   ) => void;
   onResetPricing: () => void;
   onResetUsage: () => void;
 }
 
-type PricingDrafts = Record<TrackedModelId, { input: string; output: string }>;
+type PricingDrafts = Record<ActiveTrackedModelId, { input: string; output: string }>;
 
 const PERIOD_ITEMS: ReadonlyArray<{
   key: UsagePeriodKey;
@@ -50,9 +50,13 @@ const PERIOD_ITEMS: ReadonlyArray<{
 
 function buildPricingDrafts(pricing: ModelPricingMap): PricingDrafts {
   return {
-    'gemini-3.5-transcribe-live': {
-      input: String(pricing['gemini-3.5-transcribe-live'].inputPerMillionUsd),
-      output: String(pricing['gemini-3.5-transcribe-live'].outputPerMillionUsd),
+    'gemini-transcribe-live-1': {
+      input: String(pricing['gemini-transcribe-live-1'].inputPerMillionUsd),
+      output: String(pricing['gemini-transcribe-live-1'].outputPerMillionUsd),
+    },
+    'gemini-transcribe-1': {
+      input: String(pricing['gemini-transcribe-1'].inputPerMillionUsd),
+      output: String(pricing['gemini-transcribe-1'].outputPerMillionUsd),
     },
     'gemini-3.5-flash-lite': {
       input: String(pricing['gemini-3.5-flash-lite'].inputPerMillionUsd),
@@ -114,7 +118,7 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
   };
 
   const handlePricingChange = (
-    model: TrackedModelId,
+    model: ActiveTrackedModelId,
     field: 'input' | 'output',
     raw: string
   ) => {
@@ -139,7 +143,7 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
     }
   };
 
-  const handlePricingBlur = (model: TrackedModelId, field: 'input' | 'output') => {
+  const handlePricingBlur = (model: ActiveTrackedModelId, field: 'input' | 'output') => {
     const raw = pricingDrafts[model][field].trim();
     const parsed = Number(raw);
     const currentRate = snapshot.config.pricing[model];

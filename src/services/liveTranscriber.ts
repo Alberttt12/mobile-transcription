@@ -58,8 +58,9 @@ interface RawServerContentWire {
   generation_complete?: boolean;
 }
 
-export const LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live' as const;
-// Gemini 3.5 Transcribe Live sessions last up to 10 minutes; proactively hot-swap at 9m15s with zero audio drop
+export const LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1' as const;
+export const MAX_CUSTOM_VOCABULARY_TERMS = 1000;
+// Gemini Transcribe Live 1 sessions last up to 10 minutes; proactively hot-swap at 9m15s with zero audio drop
 const DEFAULT_ROTATE_INTERVAL_MS = 9.25 * 60 * 1000;
 const DEFAULT_FINAL_FLUSH_MAX_WAIT_MS = 1400;
 const QUIET_SETTLE_AFTER_EVENT_MS = 180;
@@ -270,7 +271,7 @@ export class GeminiLiveTranscriber {
     this.customVocabulary = (options.customVocabulary ?? [])
       .map((term) => term.trim())
       .filter(Boolean)
-      .slice(0, 100);
+      .slice(0, MAX_CUSTOM_VOCABULARY_TERMS);
     this.callbacks = options.callbacks;
     this.rotateIntervalMs = options.rotateIntervalMs ?? DEFAULT_ROTATE_INTERVAL_MS;
     this.finalFlushMaxWaitMs =

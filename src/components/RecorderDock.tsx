@@ -93,7 +93,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
                 transcriptionMode === 'live' ? 'is-active is-live-mode' : ''
               }`}
               onClick={() => onChangeTranscriptionMode('live')}
-              title="Gemini 3.5 Transcribe Live 邊講邊逐字跳動"
+              title="Gemini Transcribe Live 1 邊講邊逐字跳動"
             >
               <Zap size={12} />
               <span>極速逐字</span>

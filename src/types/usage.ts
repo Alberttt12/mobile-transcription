@@ -1,7 +1,13 @@
-export type TrackedModelId =
-  | 'gemini-3.5-transcribe-live'
+export type ActiveTrackedModelId =
+  | 'gemini-transcribe-live-1'
+  | 'gemini-transcribe-1'
   | 'gemini-3.5-flash-lite'
   | 'gemini-4-hydrogen';
+
+/** Retired model kept so historical ledgers retain their original cost. */
+export type LegacyTrackedModelId = 'gemini-3.5-transcribe-live';
+
+export type TrackedModelId = ActiveTrackedModelId | LegacyTrackedModelId;
 
 export type UsagePeriodKey = 'today' | 'month' | 'all';
 

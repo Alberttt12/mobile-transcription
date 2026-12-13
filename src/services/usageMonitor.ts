@@ -5,6 +5,7 @@ import type {
   ModelPricingRate,
   ModelTokenCounts,
   TrackedModelId,
+  ActiveTrackedModelId,
   UsageDayBucket,
   UsageLedgerData,
   UsageMonitorConfig,
@@ -18,6 +19,14 @@ export const USAGE_CONFIG_STORAGE_KEY = 'flashnote_token_usage_config_v1';
 export const DEFAULT_MONTHLY_BUDGET_USD = 10;
 
 export const DEFAULT_MODEL_PRICING: ModelPricingMap = {
+  'gemini-transcribe-live-1': {
+    inputPerMillionUsd: 2.5,
+    outputPerMillionUsd: 15.0,
+  },
+  'gemini-transcribe-1': {
+    inputPerMillionUsd: 1.25,
+    outputPerMillionUsd: 7.5,
+  },
   'gemini-3.5-transcribe-live': {
     inputPerMillionUsd: 3.5,
     outputPerMillionUsd: 21.0,
@@ -33,14 +42,19 @@ export const DEFAULT_MODEL_PRICING: ModelPricingMap = {
 };
 
 export const TRACKED_MODEL_META: ReadonlyArray<{
-  id: TrackedModelId;
+  id: ActiveTrackedModelId;
   label: string;
   roleHint: string;
 }> = [
   {
-    id: 'gemini-3.5-transcribe-live',
-    label: 'Gemini 3.5 Transcribe Live',
+    id: 'gemini-transcribe-live-1',
+    label: 'Gemini Transcribe Live 1',
     roleHint: '極速即時語音串流（音訊輸入 / 文字輸出）',
+  },
+  {
+    id: 'gemini-transcribe-1',
+    label: 'Gemini Transcribe 1',
+    roleHint: '短錄音／斷線救援轉錄（音訊輸入 / 文字輸出）',
   },
   {
     id: 'gemini-3.5-flash-lite',
@@ -55,6 +69,8 @@ export const TRACKED_MODEL_META: ReadonlyArray<{
 ];
 
 const TRACKED_MODEL_IDS: ReadonlyArray<TrackedModelId> = [
+  'gemini-transcribe-live-1',
+  'gemini-transcribe-1',
   'gemini-3.5-transcribe-live',
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
@@ -64,6 +80,8 @@ const MAX_DAILY_BUCKETS = 400;
 
 function isTrackedModelId(value: string): value is TrackedModelId {
   return (
+    value === 'gemini-transcribe-live-1' ||
+    value === 'gemini-transcribe-1' ||
     value === 'gemini-3.5-transcribe-live' ||
     value === 'gemini-3.5-flash-lite' ||
     value === 'gemini-4-hydrogen'
@@ -72,6 +90,8 @@ function isTrackedModelId(value: string): value is TrackedModelId {
 
 function cloneDefaultPricing(): ModelPricingMap {
   return {
+    'gemini-transcribe-live-1': { ...DEFAULT_MODEL_PRICING['gemini-transcribe-live-1'] },
+    'gemini-transcribe-1': { ...DEFAULT_MODEL_PRICING['gemini-transcribe-1'] },
     'gemini-3.5-transcribe-live': { ...DEFAULT_MODEL_PRICING['gemini-3.5-transcribe-live'] },
     'gemini-3.5-flash-lite': { ...DEFAULT_MODEL_PRICING['gemini-3.5-flash-lite'] },
     'gemini-4-hydrogen': { ...DEFAULT_MODEL_PRICING['gemini-4-hydrogen'] },
@@ -82,6 +102,8 @@ function cloneConfig(config: UsageMonitorConfig): UsageMonitorConfig {
   return {
     monthlyBudgetUsd: config.monthlyBudgetUsd,
     pricing: {
+      'gemini-transcribe-live-1': { ...config.pricing['gemini-transcribe-live-1'] },
+      'gemini-transcribe-1': { ...config.pricing['gemini-transcribe-1'] },
       'gemini-3.5-transcribe-live': { ...config.pricing['gemini-3.5-transcribe-live'] },
       'gemini-3.5-flash-lite': { ...config.pricing['gemini-3.5-flash-lite'] },
       'gemini-4-hydrogen': { ...config.pricing['gemini-4-hydrogen'] },

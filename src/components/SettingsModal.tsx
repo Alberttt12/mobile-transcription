@@ -180,7 +180,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>極速逐字模式</span>
               </div>
               <p className="settings-mode-desc">
-                採用 Transcribe Live 邊講邊逐字跳動，適合重要會議與遠距收音（$10 約可錄 20～28 小時）。
+                採用 Transcribe Live 1 邊講邊逐字跳動，適合重要會議與遠距收音（$10 約可錄 20～28 小時）。
               </p>
             </button>
 
@@ -289,7 +289,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }
           />
           <p className="field-hint">
-            直接注入語音辨識偏置與提示詞，大幅提升人名、公司縮寫與技術術語辨識率。
+            直接注入語音辨識偏置與提示詞，大幅提升人名、公司縮寫與技術術語辨識率（最多支援 1,000 組詞彙）。
           </p>
         </div>
 

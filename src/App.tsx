@@ -496,7 +496,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    // Branch 2: Ultra-Fast Verbatim ("極速逐字") Mode — Gemini 3.5 Transcribe Live WebSocket + Optional Local VAD Gate
+    // Branch 2: Ultra-Fast Verbatim ("極速逐字") Mode — Gemini Transcribe Live 1 WebSocket + Optional Local VAD Gate
     const customVocab = settingsRef.current.customVocabulary
       .split(/[,，\n]/)
       .map((s) => s.trim())
@@ -622,7 +622,7 @@ export const App: React.FC = () => {
 - **Flash-Lite 音訊單價**：僅 $0.30 / 百萬 Tokens（較專用串流模型便宜逾 10 倍）。
 - **省流效率**：本次示範自動過濾了 **42%** 的靜音空檔。`
           : `### 💡 主要重點
-- 行動端錄音架構採用 **Gemini 3.5 Transcribe Live** 即時串流搭配**本地 VAD 靜音過濾**，停止後 **2 秒內**完成全套輸出。
+- 行動端錄音架構採用 **Gemini Transcribe Live 1** 即時串流搭配**本地 VAD 靜音過濾**，停止後 **2 秒內**完成全套輸出。
 - 透過「邊錄邊逐句翻譯」與靜音自動暫停封包機制，兼顧 0.2 秒逐字跳動體驗與省流效益。
 
 ### 📌 細節整理
@@ -912,7 +912,7 @@ export const App: React.FC = () => {
 
     const t3 = setTimeout(() => {
       setIsVadSpeaking(true);
-      setInterimText('所以我們用 Transcribe Live 搭配本地 VAD 靜音省流...');
+      setInterimText('所以我們用 Transcribe Live 1 搭配本地 VAD 靜音省流...');
     }, 2100);
 
     const t4 = setTimeout(() => {
@@ -924,9 +924,9 @@ export const App: React.FC = () => {
         timestampMs: 3200,
         formattedTime: '00:03',
         verbatimText:
-          '所以我們直接用 Gemini 3.5 Transcribe Live 搭配本地 VAD 過濾靜音，再由 Flash-Lite 逐句翻成繁體中文。',
+          '所以我們直接用 Gemini Transcribe Live 1 搭配本地 VAD 過濾靜音，再由 Flash-Lite 逐句翻成繁體中文。',
         translatedText:
-          '因此我們直接採用 Gemini 3.5 Transcribe Live 搭配本地 VAD 自動過濾靜音封包，並由 Flash-Lite 背景逐句整理為繁體中文。',
+          '因此我們直接採用 Gemini Transcribe Live 1 搭配本地 VAD 自動過濾靜音封包，並由 Flash-Lite 背景逐句整理為繁體中文。',
         translationStatus: 'done',
         detectedLanguage: 'cmn-Hant-TW',
       };
@@ -1274,7 +1274,7 @@ export const App: React.FC = () => {
             <p className="empty-desc">
               {settings.transcriptionMode === 'eco'
                 ? '目前為「超省額度模式」：本地 VAD 偵測停頓斷句並跳過靜音，由 Flash-Lite 一次完成逐字稿與繁中翻譯（省 ~80% 額度），停止後由 Gemini 4 Hydrogen 串流重點摘要。'
-                : '直連 Gemini 3.5 Transcribe Live 與本地 VAD 靜音省流引擎，邊講邊產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。'}
+                : '直連 Gemini Transcribe Live 1 與本地 VAD 靜音省流引擎，邊講邊產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。'}
             </p>
             <div className="spec-row">
               <span className="spec-tag">
