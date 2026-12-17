@@ -1,5 +1,9 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { AppSettings, RecordingSessionRecord } from '../types/recording';
+import type {
+  AppSettings,
+  RecordingSessionRecord,
+  TranscriptSegment,
+} from '../types/recording';
 
 const DB_NAME = 'flashnote-gemini-db';
 const DB_VERSION = 1;
@@ -33,6 +37,17 @@ function getDb(): Promise<IDBPDatabase<FlashNoteDB>> {
 /** Resets cached DB handle (used in isolated unit tests). */
 export function resetDbConnectionForTests(): void {
   dbPromise = null;
+}
+
+export function normalizeLoadedSegments(
+  segments: TranscriptSegment[]
+): TranscriptSegment[] {
+  return segments.map((seg) =>
+    seg.translationStatus === 'pending' ||
+    (seg.translationStatus === 'done' && !seg.translatedText.trim())
+      ? { ...seg, translationStatus: 'error' }
+      : seg
+  );
 }
 
 export async function saveSessionRecord(record: RecordingSessionRecord): Promise<void> {

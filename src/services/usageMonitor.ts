@@ -4,6 +4,7 @@ import type {
   ModelPricingMap,
   ModelPricingRate,
   ModelTokenCounts,
+  ModelUsageBreakdownItem,
   TrackedModelId,
   ActiveTrackedModelId,
   UsageDayBucket,
@@ -67,6 +68,13 @@ export const TRACKED_MODEL_META: ReadonlyArray<{
     roleHint: '重點總結・AI 追問',
   },
 ];
+
+export function getTrackedModelLabel(model: TrackedModelId): string {
+  return (
+    TRACKED_MODEL_META.find((m) => m.id === model)?.label ??
+    'Gemini 3.5 Transcribe Live (舊版)'
+  );
+}
 
 const TRACKED_MODEL_IDS: ReadonlyArray<TrackedModelId> = [
   'gemini-transcribe-live-1',
@@ -306,17 +314,25 @@ function createEmptyPeriodAccumulator(): {
   outputTokens: number;
   usdCost: number;
   requestCount: number;
+  byModel: Partial<Record<TrackedModelId, ModelUsageBreakdownItem>>;
 } {
   return {
     inputTokens: 0,
     outputTokens: 0,
     usdCost: 0,
     requestCount: 0,
+    byModel: {},
   };
 }
 
 function addModelCountsToAccumulator(
-  acc: { inputTokens: number; outputTokens: number; usdCost: number; requestCount: number },
+  acc: {
+    inputTokens: number;
+    outputTokens: number;
+    usdCost: number;
+    requestCount: number;
+    byModel: Partial<Record<TrackedModelId, ModelUsageBreakdownItem>>;
+  },
   byModel: Partial<Record<TrackedModelId, ModelTokenCounts>>,
   requestCount: number,
   pricing: ModelPricingMap
@@ -327,9 +343,29 @@ function addModelCountsToAccumulator(
     const rate = pricing[modelKey] ?? DEFAULT_MODEL_PRICING[modelKey];
     const inTok = Math.max(0, counts.inputTokens);
     const outTok = Math.max(0, counts.outputTokens);
+    const costUsd = calculateModelCostUsd(
+      { inputTokens: inTok, outputTokens: outTok },
+      rate
+    );
     acc.inputTokens += inTok;
     acc.outputTokens += outTok;
-    acc.usdCost += calculateModelCostUsd({ inputTokens: inTok, outputTokens: outTok }, rate);
+    acc.usdCost += costUsd;
+
+    const existing = acc.byModel[modelKey];
+    if (existing) {
+      existing.inputTokens += inTok;
+      existing.outputTokens += outTok;
+      existing.totalTokens += inTok + outTok;
+      existing.usdCost += costUsd;
+    } else {
+      acc.byModel[modelKey] = {
+        model: modelKey,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        totalTokens: inTok + outTok,
+        usdCost: costUsd,
+      };
+    }
   }
 }
 
@@ -338,6 +374,7 @@ function finalizePeriodSummary(acc: {
   outputTokens: number;
   usdCost: number;
   requestCount: number;
+  byModel: Partial<Record<TrackedModelId, ModelUsageBreakdownItem>>;
 }): UsagePeriodSummary {
   return {
     inputTokens: acc.inputTokens,
@@ -345,6 +382,7 @@ function finalizePeriodSummary(acc: {
     totalTokens: acc.inputTokens + acc.outputTokens,
     usdCost: acc.usdCost,
     requestCount: acc.requestCount,
+    byModel: acc.byModel,
   };
 }
 

@@ -278,6 +278,12 @@ button:disabled {
   color: hsl(12, 95%, 80%);
 }
 
+.alert-bar.is-update {
+  border-color: hsla(158, 74%, 46%, 0.35);
+  background-color: var(--signal-fast-soft);
+  color: var(--ink-primary);
+}
+
 .alert-action-btn {
   padding: 0.32rem 0.68rem;
   border-radius: var(--radius-sm);
@@ -958,6 +964,13 @@ button:disabled {
 .history-info {
   flex: 1;
   min-width: 0;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
   cursor: pointer;
 }
 
@@ -1718,5 +1731,187 @@ button:disabled {
   justify-content: space-between;
   gap: 0.6rem;
   padding-top: 0.2rem;
+}
+
+.scroll-to-latest-btn {
+  position: sticky;
+  bottom: 0.65rem;
+  align-self: center;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.42rem 0.9rem;
+  border-radius: 999px;
+  background-color: var(--bg-elevated, #22262e);
+  border: 1px solid var(--signal-fast, #2ee59d);
+  color: var(--ink-primary, #faf8f5);
+  font-size: 0.8rem;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+
+.md-prose h4 {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--ink-primary, #faf8f5);
+  margin: 0.65rem 0 0.25rem;
+}
+
+.md-prose ol {
+  margin: 0.35rem 0 0.55rem 1.25rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.md-prose li.md-sub-item {
+  margin-left: 1rem;
+  list-style-type: circle;
+  font-size: 0.92em;
+}
+
+.md-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 0.1rem 0.32rem;
+  border-radius: 4px;
+}
+
+.md-prose pre {
+  margin: 0.5rem 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border-subtle, #282d37);
+  overflow-x: auto;
+}
+
+.md-prose pre code {
+  background: transparent;
+  padding: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.md-prose blockquote {
+  margin: 0.45rem 0;
+  padding: 0.35rem 0.75rem;
+  border-left: 3px solid var(--signal-fast, #2ee59d);
+  color: var(--ink-muted, #9ca3af);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+}
+
+.md-prose hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle, #282d37);
+  margin: 0.7rem 0;
+}
+
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.5rem 0;
+}
+
+.md-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.md-prose th,
+.md-prose td {
+  border: 1px solid var(--border-subtle, #282d37);
+  padding: 0.38rem 0.55rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-prose th {
+  background: rgba(255, 255, 255, 0.05);
+  font-weight: 600;
+  color: var(--ink-primary, #faf8f5);
+}
+
+.usage-breakdown-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border-subtle, #282d37);
+}
+
+.usage-breakdown-header {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink-muted, #9ca3af);
+}
+
+.usage-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.usage-breakdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.usage-breakdown-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.usage-breakdown-name {
+  font-weight: 600;
+  color: var(--ink-primary, #faf8f5);
+}
+
+.usage-breakdown-cost {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--signal-fast, #2ee59d);
+}
+
+.usage-breakdown-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  color: var(--ink-muted, #9ca3af);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-breakdown-bar-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.usage-breakdown-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--signal-fast, #2ee59d);
+}
+
+@media (max-width: 639px) {
+  input:not([type='checkbox']):not([type='radio']),
+  textarea,
+  select {
+    font-size: 16px;
+  }
 }
 

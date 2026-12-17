@@ -100,7 +100,7 @@ export class LiveVadStreamGate {
         if (this.recentHangoverBuffer.length >= maxHangoverCache) {
           this.recentHangoverBuffer.shift();
         }
-        this.recentHangoverBuffer.push({ base64Pcm: chunk.base64Pcm, rms: chunk.rms });
+        this.recentHangoverBuffer.push(chunk);
 
         if (this.trailingSilenceChunks >= this.hangoverMax) {
           this.isSpeaking = false;
@@ -142,7 +142,7 @@ export class LiveVadStreamGate {
         if (this.preRollBuffer.length >= this.preRollMax) {
           this.preRollBuffer.shift();
         }
-        this.preRollBuffer.push({ base64Pcm: chunk.base64Pcm, rms: chunk.rms });
+        this.preRollBuffer.push(chunk);
       }
       if (this.totalChunks % 8 === 0) {
         this.onGateStateChange?.(false, this.getSavedPercent());

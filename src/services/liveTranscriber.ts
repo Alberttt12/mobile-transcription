@@ -39,6 +39,10 @@ export interface LiveTranscriberOptions {
   cadenceHoldMs?: number;
   /** Cooldown between consecutive cadence flushes (ms, default: 2000) */
   cadenceCooldownMs?: number;
+  /** Maximum reconnect attempts during hot-swap or drop recovery (default: 3) */
+  maxReconnectAttempts?: number;
+  /** Base delay (ms) for exponential backoff during reconnect (default: 500) */
+  reconnectBaseDelayMs?: number;
 }
 
 interface RawTranscriptionWire {
@@ -221,6 +225,9 @@ const DEFAULT_SOFT_BREATH_FLUSH_MS = 5500;
 const DEFAULT_HARD_UTTERANCE_FLUSH_MS = 8500;
 const DEFAULT_CADENCE_HOLD_MS = 150;
 const DEFAULT_CADENCE_COOLDOWN_MS = 2000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
+const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
+const MAX_PENDING_ROTATION_CHUNKS = 150;
 const SENTENCE_END_REGEX = /[.!?。？！]["'”’」』]?\s*$/;
 
 export class GeminiLiveTranscriber {
@@ -235,6 +242,8 @@ export class GeminiLiveTranscriber {
   private readonly hardUtteranceFlushMs: number;
   private readonly cadenceHoldMs: number;
   private readonly cadenceCooldownMs: number;
+  private readonly maxReconnectAttempts: number;
+  private readonly reconnectBaseDelayMs: number;
 
   private activeSession: Session | null = null;
   private activeUsageTracker: LiveSocketUsageTracker | null = null;
@@ -255,6 +264,10 @@ export class GeminiLiveTranscriber {
   private cadenceHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   private flushSignalCallback: (() => void) | null = null;
+  private cancelPendingConnect: (() => void) | null = null;
+  private cancelReconnectDelay: (() => void) | null = null;
+  private retiringDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  private retiringSession: Session | null = null;
 
   constructor(options: LiveTranscriberOptions) {
     const factory =
@@ -285,6 +298,14 @@ export class GeminiLiveTranscriber {
     this.cadenceHoldMs = options.cadenceHoldMs ?? DEFAULT_CADENCE_HOLD_MS;
     this.cadenceCooldownMs =
       options.cadenceCooldownMs ?? DEFAULT_CADENCE_COOLDOWN_MS;
+    this.maxReconnectAttempts = Math.max(
+      1,
+      options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS
+    );
+    this.reconnectBaseDelayMs = Math.max(
+      0,
+      options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS
+    );
   }
 
   /**
@@ -294,39 +315,105 @@ export class GeminiLiveTranscriber {
    */
   async connect(): Promise<void> {
     this.isStopping = false;
-    const { session, usageTracker } = await this.openConfiguredSession(true);
-    this.activeSession = session;
-    this.activeUsageTracker = usageTracker;
+    let opened: { session: Session; usageTracker: LiveSocketUsageTracker };
+    try {
+      opened = await this.openConfiguredSession();
+    } catch (err) {
+      if (this.isStopping && err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      throw err;
+    }
+
+    if (this.isStopping) {
+      try {
+        opened.session.close();
+      } catch {
+        // Ignore close error on cancelled session
+      }
+      return;
+    }
+
+    this.activeSession = opened.session;
+    this.activeUsageTracker = opened.usageTracker;
     this.isActiveSetupComplete = true;
     this.scheduleProactiveRotation();
     this.callbacks.onSetupReady();
   }
 
-  private openConfiguredSession(
-    isPrimaryBoot: boolean
-  ): Promise<{ session: Session; usageTracker: LiveSocketUsageTracker }> {
+  private openConfiguredSession(): Promise<{
+    session: Session;
+    usageTracker: LiveSocketUsageTracker;
+  }> {
     return new Promise<{ session: Session; usageTracker: LiveSocketUsageTracker }>(
       (resolve, reject) => {
+        if (this.isStopping) {
+          const abortErr = new Error('Gemini Live 連線已取消');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+          return;
+        }
+
         let settled = false;
         let gotSetupComplete = false;
         let openedSession: Session | null = null;
         const socketTracker = new LiveSocketUsageTracker(this.callbacks.onUsage);
 
+        const cleanupCancel = () => {
+          if (this.cancelPendingConnect === abortConnect) {
+            this.cancelPendingConnect = null;
+          }
+        };
+
         const setupTimeout = setTimeout(() => {
           if (!settled) {
             settled = true;
+            cleanupCancel();
+            if (openedSession) {
+              try {
+                openedSession.close();
+              } catch {
+                // Ignore close error on timed-out socket
+              }
+              openedSession = null;
+            }
             reject(new Error('Gemini Live WebSocket 握手逾時，請檢查網路或 API Key。'));
           }
         }, 8000);
 
+        const abortConnect = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(setupTimeout);
+          cleanupCancel();
+          if (openedSession) {
+            try {
+              openedSession.close();
+            } catch {
+              // Ignore close error on aborted socket
+            }
+            openedSession = null;
+          }
+          const abortErr = new Error('Gemini Live 連線已取消');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+
+        this.cancelPendingConnect = abortConnect;
+
         const tryResolveIfReady = () => {
           if (settled || !openedSession) return;
+          if (this.isStopping) {
+            abortConnect();
+            return;
+          }
           const sessionHasSetup = Boolean(
             (openedSession as unknown as { setupComplete?: unknown }).setupComplete
           );
           if (gotSetupComplete || sessionHasSetup) {
             settled = true;
             clearTimeout(setupTimeout);
+            cleanupCancel();
             socketTracker.recordSessionOpened();
             resolve({ session: openedSession, usageTracker: socketTracker });
           }
@@ -358,6 +445,9 @@ export class GeminiLiveTranscriber {
                 // Wait for server setupComplete before sending audio chunks
               },
               onmessage: (msg: LiveServerMessage) => {
+                if (settled && this.isStopping && !this.flushSignalCallback) {
+                  return;
+                }
                 const rawMsg = msg as unknown as Record<string, unknown>;
                 if (msg.setupComplete || rawMsg['setup_complete']) {
                   gotSetupComplete = true;
@@ -372,10 +462,19 @@ export class GeminiLiveTranscriber {
                 if (!settled) {
                   settled = true;
                   clearTimeout(setupTimeout);
+                  cleanupCancel();
+                  if (openedSession) {
+                    try {
+                      openedSession.close();
+                    } catch {
+                      // Ignore close error
+                    }
+                    openedSession = null;
+                  }
                   reject(new Error(message));
                   return;
                 }
-                if (!this.isStopping && isPrimaryBoot) {
+                if (!this.isStopping && this.activeSession === openedSession) {
                   this.callbacks.onError(new Error(message));
                 }
               },
@@ -383,6 +482,7 @@ export class GeminiLiveTranscriber {
                 if (!settled) {
                   settled = true;
                   clearTimeout(setupTimeout);
+                  cleanupCancel();
                   const reason = closeEv?.reason ? ` (${closeEv.reason})` : '';
                   reject(
                     new Error(`Gemini Live 連線於初始化完成前關閉${reason}，請檢查 API Key 權限。`)
@@ -395,14 +495,20 @@ export class GeminiLiveTranscriber {
                   !this.isRotating &&
                   this.activeSession === openedSession
                 ) {
-                  this.isActiveSetupComplete = false;
-                  this.activeSession = null;
-                  void this.hotSwapSession('偵測到連線重置，正在無縫續連⋯');
+                  void this.hotSwapSession('偵測到連線重置，正在無縫續連⋯', true);
                 }
               },
             },
           })
           .then((session) => {
+            if (settled || this.isStopping) {
+              try {
+                session.close();
+              } catch {
+                // Ignore close error on late-resolved cancelled or timed-out socket
+              }
+              return;
+            }
             openedSession = session;
             tryResolveIfReady();
           })
@@ -410,6 +516,7 @@ export class GeminiLiveTranscriber {
             if (!settled) {
               settled = true;
               clearTimeout(setupTimeout);
+              cleanupCancel();
               reject(err instanceof Error ? err : new Error(String(err)));
             }
           });
@@ -421,6 +528,10 @@ export class GeminiLiveTranscriber {
     msg: LiveServerMessage,
     socketTracker: LiveSocketUsageTracker
   ): void {
+    if (this.isStopping && !this.flushSignalCallback) {
+      return;
+    }
+
     const rawMsg = msg as unknown as Record<string, unknown>;
     const rawUsage = msg.usageMetadata ?? rawMsg['usage_metadata'];
     if (rawUsage) {
@@ -428,7 +539,7 @@ export class GeminiLiveTranscriber {
     }
 
     if ((msg.goAway || rawMsg['go_away']) && !this.isStopping && !this.isRotating) {
-      void this.hotSwapSession('長會議滿 10 分鐘自動無縫切換通道⋯');
+      void this.hotSwapSession('長會議滿 10 分鐘自動無縫切換通道⋯', false);
     }
 
     const content = (msg.serverContent ??
@@ -481,16 +592,40 @@ export class GeminiLiveTranscriber {
     }
     this.rotationTimer = setTimeout(() => {
       if (!this.isStopping) {
-        void this.hotSwapSession('長錄音自動無縫續連中⋯');
+        void this.hotSwapSession('長錄音自動無縫續連中⋯', false);
       }
     }, this.rotateIntervalMs);
+  }
+
+  private waitReconnectDelay(ms: number): Promise<boolean> {
+    if (this.isStopping) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const cancel = () => {
+        clearTimeout(timer);
+        if (this.cancelReconnectDelay === cancel) {
+          this.cancelReconnectDelay = null;
+        }
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        if (this.cancelReconnectDelay === cancel) {
+          this.cancelReconnectDelay = null;
+        }
+        resolve(!this.isStopping);
+      }, ms);
+      this.cancelReconnectDelay = cancel;
+    });
   }
 
   /**
    * Pre-connects a fresh Live WebSocket in the background before the 10-minute session cap,
    * swaps the audio stream atomically, and drains the retiring socket so zero words are lost.
    */
-  private async hotSwapSession(notice: string): Promise<void> {
+  private async hotSwapSession(
+    notice: string,
+    isUnexpectedDrop = false
+  ): Promise<void> {
     if (this.isRotating || this.isStopping) return;
     this.isRotating = true;
     this.callbacks.onStatusNotice?.(notice);
@@ -502,7 +637,7 @@ export class GeminiLiveTranscriber {
     this.isCadenceHolding = false;
     while (this.pendingCadenceChunks.length > 0) {
       const held = this.pendingCadenceChunks.shift();
-      if (held && this.pendingRotationChunks.length < 60) {
+      if (held && this.pendingRotationChunks.length < MAX_PENDING_ROTATION_CHUNKS) {
         this.pendingRotationChunks.push(held);
       }
     }
@@ -510,71 +645,98 @@ export class GeminiLiveTranscriber {
 
     const retiringSession = this.activeSession;
     const retiringTracker = this.activeUsageTracker;
+
+    if (isUnexpectedDrop) {
+      this.activeSession = null;
+      this.isActiveSetupComplete = false;
+    }
+
     try {
-      const retryDelaysMs = [500, 1500];
-      let nextConn: { session: Session; usageTracker: LiveSocketUsageTracker } | null =
-        null;
-      let lastErr: unknown;
-      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      for (let attempt = 1; attempt <= this.maxReconnectAttempts; attempt++) {
         if (this.isStopping) return;
+        if (attempt > 1) {
+          this.callbacks.onStatusNotice?.(
+            `${notice}（第 ${attempt}/${this.maxReconnectAttempts} 次重試）`
+          );
+        }
+
         try {
-          nextConn = await this.openConfiguredSession(false);
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (attempt < retryDelaysMs.length && !this.isStopping) {
-            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+          const { session: nextSession, usageTracker: nextTracker } =
+            await this.openConfiguredSession();
+
+          if (this.isStopping) {
+            try {
+              nextSession.close();
+            } catch {
+              // Ignore close error on cancelled hot-swap
+            }
+            return;
+          }
+
+          this.activeSession = nextSession;
+          this.activeUsageTracker = nextTracker;
+          this.isActiveSetupComplete = true;
+
+          while (this.pendingRotationChunks.length > 0) {
+            const buffered = this.pendingRotationChunks.shift();
+            if (buffered) {
+              this.writeAudioChunk(buffered);
+            }
+          }
+
+          if (!isUnexpectedDrop && retiringSession) {
+            this.retiringSession = retiringSession;
+            try {
+              retiringSession.sendRealtimeInput({ audioStreamEnd: true });
+              this.retiringDrainTimer = setTimeout(() => {
+                this.retiringDrainTimer = null;
+                if (this.retiringSession === retiringSession) {
+                  this.retiringSession = null;
+                }
+                retiringTracker?.flush();
+                try {
+                  retiringSession.close();
+                } catch {
+                  // Ignore close error on retiring socket
+                }
+              }, 800);
+            } catch {
+              if (this.retiringSession === retiringSession) {
+                this.retiringSession = null;
+              }
+              retiringTracker?.flush();
+            }
+          } else {
+            retiringTracker?.flush();
+            if (isUnexpectedDrop && retiringSession) {
+              try {
+                retiringSession.close();
+              } catch {
+                // Ignore close error on dropped socket
+              }
+            }
+          }
+
+          this.scheduleProactiveRotation();
+          this.callbacks.onStatusNotice?.('');
+          return;
+        } catch {
+          if (this.isStopping) return;
+          if (attempt < this.maxReconnectAttempts) {
+            const delayMs = this.reconnectBaseDelayMs * 2 ** (attempt - 1);
+            const shouldContinue = await this.waitReconnectDelay(delayMs);
+            if (!shouldContinue) return;
           }
         }
       }
-      if (!nextConn) {
-        throw lastErr instanceof Error ? lastErr : new Error('長錄音自動續連失敗');
-      }
-      if (this.isStopping) {
-        try {
-          nextConn.session.close();
-        } catch {
-          // Ignore close error if stopping
-        }
-        return;
-      }
 
-      const { session: nextSession, usageTracker: nextTracker } = nextConn;
-      this.activeSession = nextSession;
-      this.activeUsageTracker = nextTracker;
-      this.isActiveSetupComplete = true;
-
-      while (this.pendingRotationChunks.length > 0) {
-        const buffered = this.pendingRotationChunks.shift();
-        if (buffered) {
-          this.writeAudioChunk(buffered);
-        }
-      }
-
-      if (retiringSession) {
-        try {
-          retiringSession.sendRealtimeInput({ audioStreamEnd: true });
-          setTimeout(() => {
-            retiringTracker?.flush();
-            try {
-              retiringSession.close();
-            } catch {
-              // Ignore close error on retiring socket
-            }
-          }, 800);
-        } catch {
-          retiringTracker?.flush();
-        }
-      } else {
-        retiringTracker?.flush();
-      }
-
-      this.scheduleProactiveRotation();
-      this.callbacks.onStatusNotice?.('');
-    } catch (err) {
       if (!this.isStopping) {
+        this.activeSession = null;
+        this.isActiveSetupComplete = false;
+        retiringTracker?.flush();
+        this.callbacks.onStatusNotice?.('串流連線已中斷（可停止以保留已轉錄內容）');
         this.callbacks.onError(
-          err instanceof Error ? err : new Error('長錄音自動續連失敗')
+          new Error('Gemini Live 連線中斷且自動重連失敗，請檢查網路後停止並重新錄音。')
         );
       }
     } finally {
@@ -584,7 +746,7 @@ export class GeminiLiveTranscriber {
 
   private writeAudioChunk(base64Pcm: string): void {
     if (!this.activeSession || !this.isActiveSetupComplete) {
-      if (this.pendingRotationChunks.length < 60) {
+      if (this.pendingRotationChunks.length < MAX_PENDING_ROTATION_CHUNKS) {
         this.pendingRotationChunks.push(base64Pcm);
       }
       return;
@@ -599,7 +761,7 @@ export class GeminiLiveTranscriber {
       });
       this.activeUsageTracker?.recordPcmChunk(base64Pcm);
     } catch {
-      if (this.pendingRotationChunks.length < 60) {
+      if (this.pendingRotationChunks.length < MAX_PENDING_ROTATION_CHUNKS) {
         this.pendingRotationChunks.push(base64Pcm);
       }
     }
@@ -824,16 +986,33 @@ export class GeminiLiveTranscriber {
   close(): void {
     this.isStopping = true;
     this.isActiveSetupComplete = false;
+    this.cancelPendingConnect?.();
+    this.cancelPendingConnect = null;
+    this.cancelReconnectDelay?.();
+    this.cancelReconnectDelay = null;
     if (this.cadenceHoldTimer) {
       clearTimeout(this.cadenceHoldTimer);
       this.cadenceHoldTimer = null;
     }
     this.isCadenceHolding = false;
     this.pendingCadenceChunks = [];
+    this.pendingRotationChunks = [];
     this.resetUtteranceCadence();
     if (this.rotationTimer) {
       clearTimeout(this.rotationTimer);
       this.rotationTimer = null;
+    }
+    if (this.retiringDrainTimer) {
+      clearTimeout(this.retiringDrainTimer);
+      this.retiringDrainTimer = null;
+    }
+    if (this.retiringSession) {
+      try {
+        this.retiringSession.close();
+      } catch {
+        // Ignore already closed retiring session
+      }
+      this.retiringSession = null;
     }
     this.activeUsageTracker?.flush();
     this.activeUsageTracker = null;

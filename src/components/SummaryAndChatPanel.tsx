@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { Copy, MessageSquareText, Send, Sparkles } from 'lucide-react';
+import { Copy, MessageSquareText, RefreshCw, Send, Sparkles } from 'lucide-react';
 import type { ChatMessage } from '../types/recording';
 import { MarkdownBlock } from './MarkdownBlock';
 
 interface SummaryAndChatPanelProps {
   summaryMarkdown: string;
   isSummarizing: boolean;
+  canRegenerateSummary: boolean;
+  onRegenerateSummary: () => void;
   onCopySummary: () => void;
   chatMessages: ChatMessage[];
   isAskingQuestion: boolean;
@@ -15,6 +17,8 @@ interface SummaryAndChatPanelProps {
 export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
   summaryMarkdown,
   isSummarizing,
+  canRegenerateSummary,
+  onRegenerateSummary,
   onCopySummary,
   chatMessages,
   isAskingQuestion,
@@ -38,29 +42,61 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
           <span>AI 重點總結</span>
         </div>
 
-        {summaryMarkdown && (
-          <button
-            id="btn-copy-summary"
-            type="button"
-            className="icon-btn"
-            style={{ height: '32px', fontSize: '0.76rem' }}
-            onClick={onCopySummary}
-          >
-            <Copy size={13} />
-            複製總結
-          </button>
-        )}
+        <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+          {canRegenerateSummary && (
+            <button
+              id="btn-regenerate-summary"
+              type="button"
+              className="icon-btn"
+              style={{ height: '32px', fontSize: '0.76rem' }}
+              disabled={isSummarizing}
+              onClick={onRegenerateSummary}
+            >
+              <RefreshCw size={13} />
+              {summaryMarkdown ? '重新總結' : '產生總結'}
+            </button>
+          )}
+
+          {summaryMarkdown && (
+            <button
+              id="btn-copy-summary"
+              type="button"
+              className="icon-btn"
+              style={{ height: '32px', fontSize: '0.76rem' }}
+              onClick={onCopySummary}
+            >
+              <Copy size={13} />
+              複製總結
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="summary-card">
         {summaryMarkdown ? (
           <MarkdownBlock markdown={summaryMarkdown} />
         ) : (
-          <p style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
-            {isSummarizing
-              ? '正在以 Gemini 4 Hydrogen 極速串流產出總結⋯'
-              : '錄音結束後將自動在 5 秒內產出結構化總結。'}
-          </p>
+          <div>
+            <p style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
+              {isSummarizing
+                ? '正在以 Gemini 4 Hydrogen 極速串流產出總結⋯'
+                : canRegenerateSummary
+                ? '尚未產出總結（可於上方或下方點擊重新產生，逐字稿已保留）。'
+                : '錄音結束後將自動在 5 秒內產出結構化總結。'}
+            </p>
+            {!isSummarizing && canRegenerateSummary && (
+              <button
+                id="btn-regenerate-summary-inline"
+                type="button"
+                className="icon-btn"
+                style={{ marginTop: '0.6rem', height: '34px', fontSize: '0.8rem' }}
+                onClick={onRegenerateSummary}
+              >
+                <RefreshCw size={13} />
+                <span>產生總結</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 

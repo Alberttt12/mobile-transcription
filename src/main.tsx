@@ -3,17 +3,10 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 
-// PWA: when a newly deployed Service Worker takes control (skipWaiting + clientsClaim),
-// reload once so users immediately see the latest version instead of the cached build.
-if ('serviceWorker' in navigator) {
-  const hadController = Boolean(navigator.serviceWorker.controller);
-  let reloading = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController || reloading) return;
-    reloading = true;
-    window.location.reload();
-  });
-}
+import { initPwaUpdateListener } from './services/pwaUpdateGuard'
+
+// PWA: defer automatic reload when a recording or unsaved work is active
+initPwaUpdateListener()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

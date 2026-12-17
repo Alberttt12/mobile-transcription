@@ -7,6 +7,7 @@ import {
   Share2,
   ShieldCheck,
   Square,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -32,6 +33,7 @@ interface RecorderDockProps {
   onChangeTranscriptionMode: (mode: TranscriptionMode) => void;
   onToggleVadEnabled: () => void;
   onStartRecording: () => void;
+  onCancelConnecting: () => void;
   onStopRecording: () => void;
   onNewSession: () => void;
   onShareReport: () => void;
@@ -65,12 +67,15 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
   onChangeTranscriptionMode,
   onToggleVadEnabled,
   onStartRecording,
+  onCancelConnecting,
   onStopRecording,
   onNewSession,
   onShareReport,
   onDownloadMarkdown,
 }) => {
-  const isActive = phase === 'CONNECTING' || phase === 'RECORDING';
+  const isConnecting = phase === 'CONNECTING';
+  const isRecording = phase === 'RECORDING';
+  const isActive = isConnecting || isRecording;
   const isFinalizing = phase === 'FINALIZING';
   const isVadFilteringActive = transcriptionMode === 'eco' || vadEnabled;
 
@@ -231,7 +236,28 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
           </button>
         )}
 
-        {isActive ? (
+        {isConnecting ? (
+          <>
+            <button
+              id="btn-connecting-status"
+              type="button"
+              className="primary-rec-btn is-stopping"
+              disabled
+            >
+              <span>連線準備中⋯</span>
+            </button>
+            <button
+              id="btn-cancel-connecting"
+              type="button"
+              className="dock-side-btn"
+              onClick={onCancelConnecting}
+              title="取消連線"
+            >
+              <X size={16} />
+              <span>取消</span>
+            </button>
+          </>
+        ) : isRecording ? (
           <button
             id="btn-stop-recording"
             type="button"

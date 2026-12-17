@@ -77,7 +77,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 
 export async function shareOrCopyReport(
   record: RecordingSessionRecord
-): Promise<'shared' | 'copied'> {
+): Promise<'shared' | 'cancelled' | 'copied' | 'failed'> {
   const markdown = buildMarkdownReport(record);
   if (typeof navigator.share === 'function') {
     try {
@@ -88,12 +88,12 @@ export async function shareOrCopyReport(
       return 'shared';
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
-        return 'shared';
+        return 'cancelled';
       }
     }
   }
-  await copyTextToClipboard(markdown);
-  return 'copied';
+  const copied = await copyTextToClipboard(markdown);
+  return copied ? 'copied' : 'failed';
 }
 
 export function downloadMarkdownFile(record: RecordingSessionRecord): void {
@@ -107,5 +107,7 @@ export function downloadMarkdownFile(record: RecordingSessionRecord): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
 }

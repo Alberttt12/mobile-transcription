@@ -22,6 +22,7 @@ export interface TranscriptSegment {
   translationStatus: 'pending' | 'done' | 'error';
   translationError?: string;
   detectedLanguage?: string;
+  audioRetryPending?: boolean;
 }
 
 export interface ChatMessage {

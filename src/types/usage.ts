@@ -43,12 +43,21 @@ export interface UsageMonitorConfig {
   pricing: ModelPricingMap;
 }
 
+export interface ModelUsageBreakdownItem {
+  model: TrackedModelId;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  usdCost: number;
+}
+
 export interface UsagePeriodSummary {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   usdCost: number;
   requestCount: number;
+  byModel: Partial<Record<TrackedModelId, ModelUsageBreakdownItem>>;
 }
 
 export interface UsageSnapshot {

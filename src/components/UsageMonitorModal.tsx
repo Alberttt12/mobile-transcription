@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -13,6 +13,7 @@ import {
   TRACKED_MODEL_META,
   formatTokenCount,
   formatUsd,
+  getTrackedModelLabel,
 } from '../services/usageMonitor';
 import type {
   ModelPricingMap,
@@ -96,6 +97,21 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
   const activePeriodMeta =
     PERIOD_ITEMS.find((p) => p.key === selectedPeriod) ?? PERIOD_ITEMS[1];
   const activeSummary = snapshot[selectedPeriod];
+  const breakdownItems = Object.values(activeSummary.byModel)
+    .filter((item): item is NonNullable<typeof item> =>
+      Boolean(item && item.totalTokens > 0)
+    )
+    .sort((a, b) => b.usdCost - a.usdCost);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   const handleBudgetChange = (raw: string) => {
     setBudgetDraft(raw);
@@ -272,6 +288,48 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
               </span>
             </div>
           </div>
+
+          {breakdownItems.length > 0 && (
+            <div className="usage-breakdown-block" id="usage-model-breakdown">
+              <div className="usage-breakdown-header">各模型費用明細</div>
+              <div className="usage-breakdown-list">
+                {breakdownItems.map((item) => {
+                  const sharePercent =
+                    activeSummary.usdCost > 0
+                      ? Math.min(
+                          100,
+                          Math.round((item.usdCost / activeSummary.usdCost) * 100)
+                        )
+                      : 0;
+                  return (
+                    <div key={item.model} className="usage-breakdown-row">
+                      <div className="usage-breakdown-top">
+                        <span className="usage-breakdown-name">
+                          {getTrackedModelLabel(item.model)}
+                        </span>
+                        <span className="usage-breakdown-cost">
+                          {formatUsd(item.usdCost)}
+                        </span>
+                      </div>
+                      <div className="usage-breakdown-sub">
+                        <span>
+                          輸入 {formatTokenCount(item.inputTokens)} · 輸出{' '}
+                          {formatTokenCount(item.outputTokens)}
+                        </span>
+                        <span>{sharePercent}%</span>
+                      </div>
+                      <div className="usage-breakdown-bar-track" aria-hidden="true">
+                        <div
+                          className="usage-breakdown-bar-fill"
+                          style={{ width: `${sharePercent}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {snapshot.hasEstimatedLiveTokens && (
             <p className="field-hint" style={{ marginTop: '0.25rem' }}>

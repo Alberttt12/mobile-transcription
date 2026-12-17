@@ -1,9 +1,32 @@
 import { downsampleTo16kInt16, int16ToBase64 } from '../utils/pcmUtils';
 
 export interface PcmChunkEvent {
-  base64Pcm: string;
+  readonly base64Pcm: string;
   rms: number;
   pcm16: Int16Array;
+}
+
+export interface AudioInterruptionEvent {
+  kind: 'interrupted' | 'resumed' | 'track-ended';
+  message: string;
+}
+
+export interface AudioCaptureStartOptions {
+  onInterruption?: (event: AudioInterruptionEvent) => void;
+}
+
+export function createLazyPcmChunk(pcm16: Int16Array, rms: number): PcmChunkEvent {
+  let cachedBase64: string | null = null;
+  return {
+    pcm16,
+    rms,
+    get base64Pcm(): string {
+      if (cachedBase64 === null) {
+        cachedBase64 = int16ToBase64(pcm16);
+      }
+      return cachedBase64;
+    },
+  };
 }
 
 const INLINE_WORKLET_CODE = `
@@ -14,9 +37,34 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._chunkSamples = 1600; // 100ms at 16kHz
     this._outBuffer = new Int16Array(this._chunkSamples);
     this._outIndex = 0;
-    this._resamplePos = 0;
+    this._sampleAccum = 0;
+    this._phase = 0;
     this._rmsAccum = 0;
     this._rmsCount = 0;
+  }
+
+  _pushSample(sample) {
+    const clamped = Math.max(-1, Math.min(1, sample));
+    this._outBuffer[this._outIndex++] =
+      clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+
+    if (this._outIndex >= this._chunkSamples) {
+      const rms =
+        this._rmsCount > 0
+          ? Math.min(1, Math.sqrt(this._rmsAccum / this._rmsCount) * 3.2)
+          : 0;
+      const payload = this._outBuffer.slice(0);
+      this.port.postMessage(
+        {
+          pcmBuffer: payload.buffer,
+          rms,
+        },
+        [payload.buffer]
+      );
+      this._outIndex = 0;
+      this._rmsAccum = 0;
+      this._rmsCount = 0;
+    }
   }
 
   process(inputs) {
@@ -32,36 +80,26 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       const s = channel[i];
       this._rmsAccum += s * s;
       this._rmsCount++;
-    }
 
-    while (this._resamplePos < channel.length) {
-      const idx = Math.min(channel.length - 1, Math.floor(this._resamplePos));
-      const sample = Math.max(-1, Math.min(1, channel[idx]));
-      this._outBuffer[this._outIndex++] =
-        sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-
-      if (this._outIndex >= this._chunkSamples) {
-        const rms =
-          this._rmsCount > 0
-            ? Math.min(1, Math.sqrt(this._rmsAccum / this._rmsCount) * 3.5)
-            : 0;
-        const payload = this._outBuffer.slice(0);
-        this.port.postMessage(
-          {
-            pcmBuffer: payload.buffer,
-            rms,
-          },
-          [payload.buffer]
-        );
-        this._outIndex = 0;
-        this._rmsAccum = 0;
-        this._rmsCount = 0;
+      if (ratio <= 1.001) {
+        this._pushSample(s);
+        continue;
       }
 
-      this._resamplePos += ratio;
+      const nextPhase = this._phase + 1;
+      if (nextPhase < ratio) {
+        this._sampleAccum += s;
+        this._phase = nextPhase;
+      } else {
+        const remain = ratio - this._phase;
+        const avg = (this._sampleAccum + s * remain) / ratio;
+        this._pushSample(avg);
+        const carry = nextPhase - ratio;
+        this._sampleAccum = s * carry;
+        this._phase = carry;
+      }
     }
 
-    this._resamplePos -= channel.length;
     return true;
   }
 }
@@ -178,22 +216,61 @@ export class MobileAudioCapture {
   private silentGainNode: GainNode | null = null;
   private wakeLock: WakeLockSentinel | null = null;
   private isCapturing = false;
+  private aborted = false;
+  private wasInterrupted = false;
   private onWakeLockChange?: (locked: boolean) => void;
+  private onInterruption?: (event: AudioInterruptionEvent) => void;
+  private trackEndedCleanups: Array<() => void> = [];
+  private audioCtxStateCleanup: (() => void) | null = null;
 
   private recentPcmChunks: Int16Array[] = [];
   private peakRms = 0;
 
   private readonly handleVisibilityChange = async () => {
-    if (document.visibilityState === 'visible' && this.isCapturing && !this.wakeLock) {
+    if (
+      document.visibilityState !== 'visible' ||
+      this.aborted ||
+      !this.isCapturing
+    ) {
+      return;
+    }
+
+    if (!this.wakeLock) {
       await this.acquireWakeLock();
+    }
+
+    const ctx = this.audioCtx;
+    if (ctx && (ctx.state as string) !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        // State check below handles failure
+      }
+      if (this.aborted || !this.isCapturing) return;
+      if ((ctx.state as string) === 'running') {
+        if (this.wasInterrupted) {
+          this.wasInterrupted = false;
+          this.onInterruption?.({ kind: 'resumed', message: '' });
+        }
+      } else {
+        this.wasInterrupted = true;
+        this.onInterruption?.({
+          kind: 'interrupted',
+          message: '無法自動恢復麥克風，請停止後重新開始錄音。',
+        });
+      }
     }
   };
 
   async start(
     onChunk: (chunk: PcmChunkEvent) => void,
-    onWakeLockChange?: (locked: boolean) => void
+    onWakeLockChange?: (locked: boolean) => void,
+    options?: AudioCaptureStartOptions
   ): Promise<void> {
+    this.aborted = false;
+    this.wasInterrupted = false;
     this.onWakeLockChange = onWakeLockChange;
+    this.onInterruption = options?.onInterruption;
     this.recentPcmChunks = [];
     this.peakRms = 0;
 
@@ -202,16 +279,24 @@ export class MobileAudioCapture {
     }
 
     // Unlock AudioContext synchronously during the user's tap gesture (critical for iOS Safari!)
+    // Prefer native 16kHz AudioContext so the browser performs anti-aliased hardware resampling.
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.audioCtx = new AudioCtx();
-    if (this.audioCtx.state === 'suspended') {
-      void this.audioCtx.resume();
+    let audioCtx: AudioContext;
+    try {
+      audioCtx = new AudioCtx({ sampleRate: 16000 });
+    } catch {
+      audioCtx = new AudioCtx();
+    }
+    this.audioCtx = audioCtx;
+    if (audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {});
     }
 
+    let stream: MediaStream;
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -220,24 +305,78 @@ export class MobileAudioCapture {
         },
       });
     } catch (err) {
-      await this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
+      await audioCtx.close().catch(() => {});
+      if (this.audioCtx === audioCtx) {
+        this.audioCtx = null;
+      }
       throw err;
     }
 
-    if (this.audioCtx.state !== 'running') {
-      await this.audioCtx.resume();
+    if (this.aborted) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      await this.stop();
+      return;
     }
 
-    this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
+    this.stream = stream;
+
+    if (audioCtx.state !== 'running') {
+      await audioCtx.resume().catch(() => {});
+    }
+    if (this.aborted) {
+      await this.stop();
+      return;
+    }
+
+    if (typeof audioCtx.addEventListener === 'function') {
+      const handleStateChange = () => {
+        if (!this.isCapturing || this.aborted) return;
+        const state = audioCtx.state as string;
+        if (state === 'suspended' || state === 'interrupted') {
+          this.wasInterrupted = true;
+          this.onInterruption?.({
+            kind: 'interrupted',
+            message: '系統暫停了麥克風收音（可能因來電或切換 App），返回後將自動恢復⋯',
+          });
+        } else if (state === 'running' && this.wasInterrupted) {
+          this.wasInterrupted = false;
+          this.onInterruption?.({ kind: 'resumed', message: '' });
+        }
+      };
+      audioCtx.addEventListener('statechange', handleStateChange);
+      this.audioCtxStateCleanup = () => {
+        audioCtx.removeEventListener('statechange', handleStateChange);
+      };
+    }
+
+    this.trackEndedCleanups = [];
+    for (const track of stream.getTracks()) {
+      if (typeof track.addEventListener === 'function') {
+        const handleTrackEnded = () => {
+          if (!this.isCapturing || this.aborted) return;
+          this.onInterruption?.({
+            kind: 'track-ended',
+            message:
+              '麥克風裝置已中斷（例如藍牙耳機斷線或系統回收權限），請停止並重新開始錄音。',
+          });
+        };
+        track.addEventListener('ended', handleTrackEnded);
+        this.trackEndedCleanups.push(() => {
+          track.removeEventListener('ended', handleTrackEnded);
+        });
+      }
+    }
+
+    this.sourceNode = audioCtx.createMediaStreamSource(stream);
     // Connect processing nodes through a 0-gain sink to destination so WebKit / iOS Safari actively pulls audio frames!
-    this.silentGainNode = this.audioCtx.createGain();
+    this.silentGainNode = audioCtx.createGain();
     this.silentGainNode.gain.value = 0;
-    this.silentGainNode.connect(this.audioCtx.destination);
-    this.isCapturing = true;
+    this.silentGainNode.connect(audioCtx.destination);
 
     const recordPcmFrame = (pcm16: Int16Array, rms: number) => {
-      if (!this.isCapturing || pcm16.length === 0) return;
+      if (!this.isCapturing || this.aborted || pcm16.length === 0) return;
       if (rms > this.peakRms) {
         this.peakRms = rms;
       }
@@ -245,28 +384,25 @@ export class MobileAudioCapture {
         this.recentPcmChunks.shift();
       }
       this.recentPcmChunks.push(pcm16);
-      onChunk({
-        base64Pcm: int16ToBase64(pcm16),
-        rms,
-        pcm16,
-      });
+      onChunk(createLazyPcmChunk(pcm16, rms));
     };
-
-    await this.acquireWakeLock();
-    document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     // Load AudioWorklet via inline Blob URL (0 network latency, immune to subpath/SW caching quirks)
     let workletLoaded = false;
-    if (this.audioCtx.audioWorklet) {
+    if (audioCtx.audioWorklet) {
       let blobUrl: string | null = null;
       try {
         const blob = new Blob([INLINE_WORKLET_CODE], {
           type: 'application/javascript',
         });
         blobUrl = URL.createObjectURL(blob);
-        await this.audioCtx.audioWorklet.addModule(blobUrl);
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        if (this.aborted) {
+          await this.stop();
+          return;
+        }
         this.workletNode = new AudioWorkletNode(
-          this.audioCtx,
+          audioCtx,
           'pcm-16k-capture-processor'
         );
         this.workletNode.port.onmessage = (
@@ -274,8 +410,6 @@ export class MobileAudioCapture {
         ) => {
           recordPcmFrame(new Int16Array(ev.data.pcmBuffer), ev.data.rms);
         };
-        this.sourceNode.connect(this.workletNode);
-        this.workletNode.connect(this.silentGainNode);
         workletLoaded = true;
       } catch {
         workletLoaded = false;
@@ -286,11 +420,21 @@ export class MobileAudioCapture {
       }
     }
 
-    if (!workletLoaded && this.audioCtx && this.silentGainNode) {
-      const sampleRate = this.audioCtx.sampleRate;
-      const processor = this.audioCtx.createScriptProcessor(4096, 1, 1);
+    if (this.aborted) {
+      await this.stop();
+      return;
+    }
+
+    this.isCapturing = true;
+
+    if (workletLoaded && this.workletNode && this.sourceNode && this.silentGainNode) {
+      this.sourceNode.connect(this.workletNode);
+      this.workletNode.connect(this.silentGainNode);
+    } else if (this.sourceNode && this.silentGainNode) {
+      const sampleRate = audioCtx.sampleRate;
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processor.onaudioprocess = (e: AudioProcessingEvent) => {
-        if (!this.isCapturing) return;
+        if (!this.isCapturing || this.aborted) return;
         const input = e.inputBuffer.getChannelData(0);
         const { pcm16, rms } = downsampleTo16kInt16(input, sampleRate, 16000);
         recordPcmFrame(pcm16, rms);
@@ -299,6 +443,13 @@ export class MobileAudioCapture {
       processor.connect(this.silentGainNode);
       this.fallbackNode = processor;
     }
+
+    await this.acquireWakeLock();
+    if (this.aborted) {
+      await this.stop();
+      return;
+    }
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   /**
@@ -325,21 +476,43 @@ export class MobileAudioCapture {
   private async acquireWakeLock(): Promise<void> {
     try {
       if ('wakeLock' in navigator && navigator.wakeLock) {
-        this.wakeLock = await navigator.wakeLock.request('screen');
+        const sentinel = await navigator.wakeLock.request('screen');
+        if (this.aborted || !this.isCapturing) {
+          await sentinel.release().catch(() => {});
+          return;
+        }
+        this.wakeLock = sentinel;
         this.onWakeLockChange?.(true);
-        this.wakeLock.addEventListener('release', () => {
-          this.wakeLock = null;
-          this.onWakeLockChange?.(false);
+        sentinel.addEventListener('release', () => {
+          if (this.wakeLock === sentinel) {
+            this.wakeLock = null;
+            this.onWakeLockChange?.(false);
+          }
         });
       }
     } catch {
-      this.onWakeLockChange?.(false);
+      if (!this.aborted) {
+        this.onWakeLockChange?.(false);
+      }
     }
   }
 
   async stop(): Promise<void> {
+    this.aborted = true;
     this.isCapturing = false;
+    this.wasInterrupted = false;
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+
+    if (this.audioCtxStateCleanup) {
+      this.audioCtxStateCleanup();
+      this.audioCtxStateCleanup = null;
+    }
+    if (this.trackEndedCleanups.length > 0) {
+      for (const cleanup of this.trackEndedCleanups) {
+        cleanup();
+      }
+      this.trackEndedCleanups = [];
+    }
 
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;

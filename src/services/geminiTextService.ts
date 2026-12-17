@@ -288,6 +288,32 @@ export async function verifyGeminiApiKey(
   );
 }
 
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Safety-net fallback: if the user recorded a very short voice clip (<2s) or experienced
  * a WebSocket hiccup so Live streaming emitted 0 segments despite audible mic energy,
@@ -298,6 +324,7 @@ export async function transcribeWavFallbackFast(params: {
   wavBase64: string;
   inputLanguage?: InputLanguageMode;
   customVocabulary?: string;
+  retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
   retryDelayMs?: number;
@@ -308,11 +335,13 @@ export async function transcribeWavFallbackFast(params: {
     wavBase64,
     inputLanguage,
     customVocabulary,
+    retryBaseDelayMs,
     clientFactory = createClient,
     onUsage,
-    retryDelayMs = 450,
+    retryDelayMs,
     timeoutMs = 20_000,
   } = params;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
   const ai = clientFactory(apiKey);
   const languageCodes = inputLanguage ? resolveBcp47LanguageCodes(inputLanguage) : [];
   const vocabTerms = parseCustomVocabularyTerms(customVocabulary);
@@ -333,7 +362,7 @@ export async function transcribeWavFallbackFast(params: {
       { model: BATCH_TRANSCRIBE_MODEL },
     ],
     timeoutMs,
-    retryBaseDelayMs: retryDelayMs,
+    retryBaseDelayMs: effectiveRetryDelayMs,
     onUsage,
   });
 
@@ -453,7 +482,12 @@ export function needsTranslationRepair(
         srcLatinWords.length >= 2 &&
         srcHan < srcLatinWords.length);
 
-    if (!isForeignSource || (wordCount <= 1 && srcLatin < 15)) {
+    const trimmedWord = verbatimText.trim();
+    const isShortCodeOrAcronym =
+      wordCount <= 1 &&
+      (/^[A-Z0-9._-]{1,8}$/.test(trimmedWord) || srcLatin <= 3);
+
+    if (!isForeignSource || isShortCodeOrAcronym) {
       return false;
     }
 
@@ -520,6 +554,13 @@ export function needsTranslationRepair(
     if (srcCjk >= 4 && srcLatin === 0) {
       return countMatches(translatedText, LATIN_REGEX) === 0;
     }
+    if (
+      (inputLanguage === 'de-DE' || /[äöüßÄÖÜ]/.test(verbatimText)) &&
+      wordCount >= 3 &&
+      normalizeForCompare(translatedText) === normalizeForCompare(verbatimText)
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -565,12 +606,33 @@ export function parseEcoUtteranceJson(rawText: string): EcoUtteranceResult {
       ...(detectedLanguage ? { detectedLanguage } : {}),
     };
   } catch {
-    const unescapeJsonString = (s: string): string =>
-      s
-        .replace(/\\n/g, '\n')
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, '\\')
-        .trim();
+    const unescapeJsonString = (s: string): string => {
+      try {
+        return (JSON.parse(`"${s}"`) as string).trim();
+      } catch {
+        return s
+          .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+            String.fromCharCode(parseInt(hex, 16))
+          )
+          .replace(/\\(["\\/bfnrt])/g, (_, ch: string) => {
+            switch (ch) {
+              case 'n':
+                return '\n';
+              case 'r':
+                return '\r';
+              case 't':
+                return '\t';
+              case 'b':
+                return '\b';
+              case 'f':
+                return '\f';
+              default:
+                return ch;
+            }
+          })
+          .trim();
+      }
+    };
 
     const verbatimMatch = cleaned.match(/"verbatim"\s*:\s*"((?:[^"\\]|\\.)*)"/);
     if (verbatimMatch) {
@@ -689,6 +751,7 @@ export async function transcribeAndTranslateWavEco(params: {
   customVocabulary?: string;
   recentContext?: string[];
   overlapFromPrevious?: boolean;
+  retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
   retryDelayMs?: number;
@@ -702,11 +765,13 @@ export async function transcribeAndTranslateWavEco(params: {
     customVocabulary,
     recentContext = [],
     overlapFromPrevious = false,
+    retryBaseDelayMs,
     clientFactory,
     onUsage,
-    retryDelayMs = 450,
+    retryDelayMs,
     timeoutMs,
   } = params;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
 
   const wavTimeoutMs = timeoutMs ?? 20_000;
   const ai = clientFactory ? clientFactory(apiKey) : createClient(apiKey);
@@ -781,7 +846,7 @@ export async function transcribeAndTranslateWavEco(params: {
         { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
       ],
       timeoutMs: wavTimeoutMs,
-      retryBaseDelayMs: retryDelayMs,
+      retryBaseDelayMs: effectiveRetryDelayMs,
       onUsage,
     });
     parsed = parseEcoUtteranceJson(response.text ?? '');
@@ -796,7 +861,7 @@ export async function transcribeAndTranslateWavEco(params: {
       customVocabulary,
       clientFactory,
       onUsage,
-      retryDelayMs,
+      retryDelayMs: effectiveRetryDelayMs,
       timeoutMs: wavTimeoutMs,
     });
     if (!fallbackVerbatim) {
@@ -812,7 +877,7 @@ export async function transcribeAndTranslateWavEco(params: {
         recentContext,
         clientFactory,
         onUsage,
-        retryDelayMs,
+        retryDelayMs: effectiveRetryDelayMs,
         timeoutMs,
       });
       return {
@@ -848,6 +913,7 @@ export async function transcribeAndTranslateWavEco(params: {
         targetLanguage,
         customVocabulary,
         recentContext,
+        retryBaseDelayMs,
         clientFactory,
         onUsage,
         retryDelayMs,
@@ -894,6 +960,7 @@ export async function translateUtteranceFast(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext: string[];
+  retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
   retryDelayMs?: number;
@@ -906,11 +973,13 @@ export async function translateUtteranceFast(params: {
     targetLanguage,
     customVocabulary,
     recentContext,
+    retryBaseDelayMs,
     clientFactory = createClient,
     onUsage,
-    retryDelayMs = 450,
+    retryDelayMs,
     timeoutMs = 12_000,
   } = params;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
 
   const trimmedSource = verbatimText.trim();
   if (!trimmedSource) {
@@ -924,7 +993,6 @@ export async function translateUtteranceFast(params: {
 
   const sourceHint = describeSourceLanguageHint(inputLanguage);
   const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
-
   const vocabHint = customVocabulary?.trim()
     ? `專有名詞詞庫參考（請保留正確專有名詞拼寫或使用慣用譯法）：${customVocabulary.trim()}\n\n`
     : '';
@@ -952,7 +1020,7 @@ export async function translateUtteranceFast(params: {
       { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
     ],
     timeoutMs,
-    retryBaseDelayMs: retryDelayMs,
+    retryBaseDelayMs: effectiveRetryDelayMs,
     onUsage,
   });
 
@@ -966,8 +1034,8 @@ export async function translateUtteranceFast(params: {
 
   const strictPrompt =
     targetLanguage === '繁體中文'
-      ? `【強制翻譯任務】請將以下${sourceHint || '外語'}句子完整翻譯成「台灣繁體中文」，禁止保留原文不翻、輸出外語句子或回傳空白字串。即使原文只是半句、語氣詞或很長的從句，也必須完整翻成繁體中文，只輸出中文譯文：\n\n${trimmedSource}`
-      : `STRICT TRANSLATION TASK: Translate the following text completely into ${targetLanguage}. Do NOT echo the source language and do NOT return an empty string even if it is a long, incomplete, or brief clause. Output ONLY the ${targetLanguage} translation:\n\n${trimmedSource}`;
+      ? `【強制翻譯任務】請將以下${sourceHint || '外語'}句子完整翻譯成「台灣繁體中文」，禁止保留原文不翻、輸出外語句子或回傳空白字串。即使原文只是半句、語氣詞或很長的從句，也必須完整翻成繁體中文，只輸出中文譯文：\n\n${vocabHint}${trimmedSource}`
+      : `STRICT TRANSLATION TASK: Translate the following text completely into ${targetLanguage}. Do NOT echo the source language and do NOT return an empty string even if it is a long, incomplete, or brief clause. Output ONLY the ${targetLanguage} translation:\n\n${vocabHint}${trimmedSource}`;
 
   const { response: retryResponse } = await generateContentWithRetry({
     ai,
@@ -978,7 +1046,7 @@ export async function translateUtteranceFast(params: {
       { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
     ],
     timeoutMs,
-    retryBaseDelayMs: retryDelayMs,
+    retryBaseDelayMs: effectiveRetryDelayMs,
     onUsage,
   });
 
@@ -1034,6 +1102,21 @@ export class ParallelTranslationQueue {
   }
 
   /**
+   * Drops all queued tasks that have not yet started and resolves idle waiters if nothing is in-flight.
+   */
+  clear(): void {
+    this.queue.length = 0;
+    if (this.activeCount === 0) {
+      const resolvers = this.idleResolvers.splice(0);
+      for (const r of resolvers) r();
+    }
+  }
+
+  get pendingCount(): number {
+    return this.activeCount + this.queue.length;
+  }
+
+  /**
    * Resolves once all currently queued utterance translations finish, bounded by maxWaitMs.
    */
   async waitForIdle(maxWaitMs = 2400): Promise<void> {
@@ -1062,16 +1145,25 @@ export class ParallelTranslationQueue {
 }
 
 /**
- * Opens a streaming generation, retrying transient overload errors (503/429...)
- * with exponential backoff, then falling back to FAST_TEXT_MODEL.
+ * Streams a generation and consumes chunks, retrying transient overload errors (503/429...)
+ * both before stream open AND mid-stream with exponential backoff, falling back to FAST_TEXT_MODEL.
  */
-async function openStreamWithRetry(
-  ai: GoogleGenAI,
-  contents: string
-): Promise<{
-  stream: Awaited<ReturnType<GoogleGenAI['models']['generateContentStream']>>;
-  model: TrackedModelId;
-}> {
+async function consumeStreamWithRetry(params: {
+  ai: GoogleGenAI;
+  contents: string;
+  onChunk: (accumulatedText: string) => void;
+  signal?: AbortSignal;
+  retryBaseDelayMs?: number;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
+}): Promise<string> {
+  const {
+    ai,
+    contents,
+    onChunk,
+    signal,
+    retryBaseDelayMs = 800,
+    onUsage,
+  } = params;
   const attempts: TrackedModelId[] = [
     SUMMARY_AND_QA_MODEL,
     SUMMARY_AND_QA_MODEL,
@@ -1080,22 +1172,66 @@ async function openStreamWithRetry(
     FAST_TEXT_MODEL,
   ];
   let lastErr: unknown;
+
   for (let i = 0; i < attempts.length; i++) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    const attemptModel = attempts[i];
+    let accumulated = '';
+    let latestUsage: unknown;
+    let shouldReportUsage = false;
+
     try {
       const stream = await ai.models.generateContentStream({
-        model: attempts[i],
+        model: attemptModel,
         contents,
         config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
       });
-      return { stream, model: attempts[i] };
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          shouldReportUsage = true;
+          throw createAbortError();
+        }
+        const rawUsage = getRawUsageMetadata(chunk);
+        if (rawUsage) {
+          latestUsage = rawUsage;
+        }
+        const piece = chunk.text ?? '';
+        if (piece) {
+          accumulated += piece;
+          onChunk(accumulated);
+        }
+      }
+
+      shouldReportUsage = true;
+      return accumulated.trim();
     } catch (err) {
+      if (signal?.aborted) {
+        shouldReportUsage = true;
+        throw createAbortError();
+      }
       lastErr = err;
-      if (!isTransientError(err)) throw err;
-      if (i < attempts.length - 1) {
-        await new Promise((r) => setTimeout(r, 800 * 2 ** Math.min(i, 3)));
+      if (!isTransientError(err) || i === attempts.length - 1) {
+        shouldReportUsage = true;
+        throw err;
+      }
+      if (accumulated) {
+        onChunk('');
+      }
+      await waitWithAbort(retryBaseDelayMs * 2 ** Math.min(i, 3), signal);
+    } finally {
+      if (latestUsage && shouldReportUsage) {
+        reportUsageMetadata(attemptModel, latestUsage, onUsage);
       }
     }
   }
+
   throw lastErr;
 }
 
@@ -1107,62 +1243,97 @@ export const SUMMARY_PROMPT = `請以「台灣繁體中文」輸出極精煉、�
 ### 🔍 專有名詞
 （條列提到的專有名詞、專業術語或關鍵概念解釋；若無特定專有名詞則寫「- 無特定專有名詞」）`;
 
+export function buildSummaryPrompt(targetLanguage: TargetLanguage = '繁體中文'): string {
+  switch (targetLanguage) {
+    case 'English':
+      return `Summarize the transcript below concisely in natural English using strictly these three Markdown headings, with bullet points (- ) for all items and NO timestamps:
+### 💡 主要重點
+(List the 3–5 core takeaways and conclusions as concise bullet points)
+### 📌 細節整理
+(Summarize key context, discussion points, arguments, and important details as concise bullet points)
+### 🔍 專有名詞
+(List proper nouns, technical terms, or key concepts with brief explanations; write "- None" if none)`;
+    case '日本語':
+      return `以下の文字起こし内容を、自然な日本語で簡潔かつ分かりやすく要約してください。必ず以下の3つのMarkdown見出しのみを使用し、すべての内容を箇条書き（- ）で記述してください（タイムスタンプは記載しないでください）：
+### 💡 主要重點
+（録音内容の最も重要な3〜5つのポイントと結論を簡潔に箇条書き）
+### 📌 細節整理
+（重要な文脈、議論の内容、論点、詳細情報を整理して箇条書き）
+### 🔍 專有名詞
+（登場した固有名詞・専門用語・重要概念の解説を箇条書き。該当がない場合は「- 特になし」と記載）`;
+    case '한국어':
+      return `아래 녹음 내용을 자연스러운 한국어로 핵심만 간결하게 요약해 주세요. 반드시 다음 3개의 Markdown 제목만 사용하고 모든 내용은 글머리 기호(- )로 작성하세요(타임스탬프는 표기하지 마세요):
+### 💡 主要重點
+(녹음의 핵심 요점과 결론 3~5가지를 간결하게 정리)
+### 📌 細節整理
+(주요 맥락, 논의 내용, 논점 및 세부 사항을 정리)
+### 🔍 專有名詞
+(언급된 고유명사, 전문 용어 또는 핵심 개념 설명; 없으면 "- 해당 없음" 작성)`;
+    case '繁體中文':
+    default:
+      return SUMMARY_PROMPT;
+  }
+}
+
 /**
  * Streams structured summary immediately upon pressing Stop using gemini-4-hydrogen (LOW thinking).
  */
 export async function streamStructuredSummary(params: {
   apiKey: string;
   segments: TranscriptSegment[];
+  targetLanguage?: TargetLanguage;
   onChunk: (accumulatedMarkdown: string) => void;
+  signal?: AbortSignal;
+  retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
   const {
     apiKey,
     segments,
+    targetLanguage = '繁體中文',
     onChunk,
+    signal,
+    retryBaseDelayMs,
     clientFactory = createClient,
     onUsage,
   } = params;
-  if (segments.length === 0) {
-    const emptyMsg = '### 💡 主要重點\n- 未偵測到語音內容，請確認麥克風音量後重試。';
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const validSegments = segments.filter(
+    (s) => !s.audioRetryPending && s.verbatimText.trim().length > 0
+  );
+  if (validSegments.length === 0) {
+    const emptyMsg =
+      targetLanguage === 'English'
+        ? '### 💡 主要重點\n- No audible speech detected. Please check microphone input and try again.'
+        : targetLanguage === '日本語'
+        ? '### 💡 主要重點\n- 音声が検出されませんでした。マイク音量をご確認のうえ再試行してください。'
+        : targetLanguage === '한국어'
+        ? '### 💡 主要重點\n- 음성이 감지되지 않았습니다. 마이크 입력을 확인한 후 다시 시도해 주세요.'
+        : '### 💡 主要重點\n- 未偵測到語音內容，請確認麥克風音量後重試。';
     onChunk(emptyMsg);
     return emptyMsg;
   }
 
   const ai = clientFactory(apiKey);
-  const transcriptBody = segments.map((s) => s.verbatimText).join('\n');
+  const transcriptBody = validSegments.map((s) => s.verbatimText).join('\n');
+  const summaryPrompt = buildSummaryPrompt(targetLanguage);
 
-  const { stream, model: usedModel } = await openStreamWithRetry(
+  return consumeStreamWithRetry({
     ai,
-    `${SUMMARY_PROMPT}
+    contents: `${summaryPrompt}
 
 ---
 錄音逐字稿原文：
-${transcriptBody}`
-  );
-
-  let accumulated = '';
-  let latestUsage: unknown;
-  try {
-    for await (const chunk of stream) {
-      const rawUsage = getRawUsageMetadata(chunk);
-      if (rawUsage) {
-        latestUsage = rawUsage;
-      }
-      const piece = chunk.text ?? '';
-      if (piece) {
-        accumulated += piece;
-        onChunk(accumulated);
-      }
-    }
-  } finally {
-    if (latestUsage) {
-      reportUsageMetadata(usedModel, latestUsage, onUsage);
-    }
-  }
-
-  return accumulated.trim();
+${transcriptBody}`,
+    onChunk,
+    signal,
+    retryBaseDelayMs,
+    onUsage,
+  });
 }
 
 /**
@@ -1175,7 +1346,10 @@ export async function streamFollowUpAnswer(params: {
   summaryMarkdown: string;
   chatHistory: ChatMessage[];
   question: string;
+  targetLanguage?: TargetLanguage;
   onChunk: (accumulatedAnswer: string) => void;
+  signal?: AbortSignal;
+  retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
@@ -1185,19 +1359,22 @@ export async function streamFollowUpAnswer(params: {
     summaryMarkdown,
     chatHistory,
     question,
+    targetLanguage = '繁體中文',
     onChunk,
+    signal,
+    retryBaseDelayMs,
     clientFactory = createClient,
     onUsage,
   } = params;
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const ai = clientFactory(apiKey);
 
   const transcriptText = segments
-    .map(
-      (s) =>
-        `原文: ${s.verbatimText}${
-          s.translatedText ? ` | 譯文: ${s.translatedText}` : ''
-        }`
-    )
+    .filter((s) => !s.audioRetryPending)
+    .map((s) => s.verbatimText.trim() || s.translatedText.trim())
+    .filter(Boolean)
     .join('\n');
 
   const historyText =
@@ -1208,9 +1385,12 @@ export async function streamFollowUpAnswer(params: {
           .join('\n')}\n`
       : '';
 
+  const replyLangLabel =
+    targetLanguage === '繁體中文' ? '台灣繁體中文' : targetLanguage;
+
   const prompt = `你是一位精準快速的錄音內容分析助手。請根據下方提供的「錄音逐字稿」與「摘要」回答使用者的追問。
 規則：
-1. 請以台灣繁體中文簡潔回答，直擊重點，請勿標註時間戳記。
+1. 請以「${replyLangLabel}」簡潔回答，直擊重點，請勿標註時間戳記。
 2. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。
 
 ---
@@ -1222,30 +1402,12 @@ ${transcriptText}
 ${historyText}
 使用者問題：${question}`;
 
-  const { stream, model: usedModel } = await openStreamWithRetry(
+  return consumeStreamWithRetry({
     ai,
-    prompt
-  );
-
-  let accumulated = '';
-  let latestUsage: unknown;
-  try {
-    for await (const chunk of stream) {
-      const rawUsage = getRawUsageMetadata(chunk);
-      if (rawUsage) {
-        latestUsage = rawUsage;
-      }
-      const piece = chunk.text ?? '';
-      if (piece) {
-        accumulated += piece;
-        onChunk(accumulated);
-      }
-    }
-  } finally {
-    if (latestUsage) {
-      reportUsageMetadata(usedModel, latestUsage, onUsage);
-    }
-  }
-
-  return accumulated.trim();
+    contents: prompt,
+    onChunk,
+    signal,
+    retryBaseDelayMs,
+    onUsage,
+  });
 }

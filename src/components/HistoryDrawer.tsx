@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Search, Trash2, X } from 'lucide-react';
 import type { RecordingSessionRecord } from '../types/recording';
 import { formatElapsedTimestamp } from '../utils/pcmUtils';
@@ -23,6 +23,27 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   onClearAll,
 }) => {
   const [query, setQuery] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const handleClose = () => {
+    setConfirmClearAll(false);
+    setConfirmDeleteId(null);
+    onClose();
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setConfirmClearAll(false);
+        setConfirmDeleteId(null);
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -41,7 +62,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="本機歷史紀錄">
+    <div className="backdrop" onClick={handleClose} role="dialog" aria-modal="true" aria-label="本機歷史紀錄">
       <div className="sheet-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 className="modal-title">本機文字紀錄（{records.length}）</h2>
@@ -51,10 +72,24 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 id="btn-clear-all-history"
                 type="button"
                 className="icon-btn"
-                style={{ height: '34px', fontSize: '0.76rem', color: 'var(--signal-rec)' }}
-                onClick={onClearAll}
+                style={{
+                  height: '34px',
+                  fontSize: '0.76rem',
+                  color: 'var(--signal-rec)',
+                  borderColor: confirmClearAll ? 'var(--signal-rec)' : undefined,
+                  fontWeight: confirmClearAll ? 700 : undefined,
+                }}
+                onClick={() => {
+                  if (!confirmClearAll) {
+                    setConfirmClearAll(true);
+                    setConfirmDeleteId(null);
+                    return;
+                  }
+                  setConfirmClearAll(false);
+                  onClearAll();
+                }}
               >
-                清空全部
+                {confirmClearAll ? '確認清空？' : '清空全部'}
               </button>
             )}
             <button
@@ -62,7 +97,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
               type="button"
               className="icon-btn"
               style={{ height: '34px', minWidth: '34px', padding: 0 }}
-              onClick={onClose}
+              onClick={handleClose}
               aria-label="關閉歷史紀錄"
             >
               <X size={16} />
@@ -110,11 +145,12 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                     rec.id === activeRecordId ? 'is-selected' : ''
                   }`}
                 >
-                  <div
+                  <button
+                    type="button"
                     className="history-info"
                     onClick={() => {
                       onSelectRecord(rec);
-                      onClose();
+                      handleClose();
                     }}
                   >
                     <div className="history-title">{rec.title}</div>
@@ -138,15 +174,36 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         </span>
                       )}
                     </div>
-                  </div>
+                  </button>
                   <button
                     type="button"
                     className="icon-btn"
-                    style={{ height: '32px', minWidth: '32px', padding: 0 }}
-                    onClick={() => onDeleteRecord(rec.id)}
-                    aria-label={`刪除 ${rec.title}`}
+                    style={{
+                      height: '32px',
+                      minWidth: confirmDeleteId === rec.id ? '58px' : '32px',
+                      padding: confirmDeleteId === rec.id ? '0 0.45rem' : 0,
+                      color: confirmDeleteId === rec.id ? 'var(--signal-rec)' : undefined,
+                      borderColor:
+                        confirmDeleteId === rec.id ? 'var(--signal-rec)' : undefined,
+                      fontSize: '0.72rem',
+                      fontWeight: confirmDeleteId === rec.id ? 700 : undefined,
+                    }}
+                    onClick={() => {
+                      if (confirmDeleteId !== rec.id) {
+                        setConfirmDeleteId(rec.id);
+                        setConfirmClearAll(false);
+                        return;
+                      }
+                      setConfirmDeleteId(null);
+                      onDeleteRecord(rec.id);
+                    }}
+                    aria-label={
+                      confirmDeleteId === rec.id
+                        ? `確認刪除 ${rec.title}`
+                        : `刪除 ${rec.title}`
+                    }
                   >
-                    <Trash2 size={14} />
+                    {confirmDeleteId === rec.id ? '確認刪除' : <Trash2 size={14} />}
                   </button>
                 </div>
               );

@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import { Copy, RefreshCw } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowDown, Copy, RefreshCw } from 'lucide-react';
 import type {
   RecorderPhase,
   TargetLanguage,
@@ -24,6 +24,8 @@ interface BilingualTranscriptListProps {
   onCopyTranscript: () => void;
 }
 
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 96;
+
 export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = ({
   segments,
   interimText,
@@ -39,15 +41,42 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
   onRetryAllFailed,
   onCopyTranscript,
 }) => {
+  const sectionRef = useRef<HTMLElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const isLive = phase === 'CONNECTING' || phase === 'RECORDING';
   const failedCount = segments.filter((s) => s.translationStatus === 'error').length;
 
   useEffect(() => {
-    if (isLive && bottomRef.current) {
+    const scroller = sectionRef.current?.closest('.workspace-body');
+    if (!scroller) return;
+
+    const handleScroll = () => {
+      const distanceFromBottom =
+        scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight);
+      const nearBottom = distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+      isNearBottomRef.current = nearBottom;
+      setShowScrollToLatest(!nearBottom);
+    };
+
+    scroller.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', handleScroll);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isLive && isNearBottomRef.current && bottomRef.current) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, [segments.length, interimText, isLive, pendingEcoUtterances]);
+
+  const handleScrollToLatest = () => {
+    isNearBottomRef.current = true;
+    setShowScrollToLatest(false);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
 
   const renderLiveStatusCard = () => {
     if (transcriptionMode === 'eco') {
@@ -107,6 +136,7 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
 
   return (
     <section
+      ref={sectionRef}
       aria-label="即時雙語逐字稿"
       style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
     >
@@ -115,6 +145,8 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
           <button
             id="btn-view-bilingual"
             type="button"
+            role="tab"
+            aria-selected={viewMode === 'bilingual'}
             className={`filter-chip ${viewMode === 'bilingual' ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode('bilingual')}
           >
@@ -123,6 +155,8 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
           <button
             id="btn-view-translation"
             type="button"
+            role="tab"
+            aria-selected={viewMode === 'translation'}
             className={`filter-chip ${viewMode === 'translation' ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode('translation')}
           >
@@ -131,6 +165,8 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
           <button
             id="btn-view-verbatim"
             type="button"
+            role="tab"
+            aria-selected={viewMode === 'verbatim'}
             className={`filter-chip ${viewMode === 'verbatim' ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode('verbatim')}
           >
@@ -172,51 +208,92 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
         </div>
       </div>
 
-      <div className="segment-list">
+      <div className="transcript-stream">
         {segments.map((seg) => (
-          <article key={seg.id} className="segment-item">
+          <article key={seg.id} className="segment-card">
             <div className="segment-meta">
               <span>[{seg.formattedTime}]</span>
               {seg.detectedLanguage && <span>{seg.detectedLanguage}</span>}
             </div>
 
-            {viewMode !== 'translation' && (
-              <p className="segment-verbatim">{seg.verbatimText}</p>
-            )}
-
-            {viewMode !== 'verbatim' && (
-              <div
-                className={`segment-translation ${
-                  viewMode === 'translation' ? 'is-only' : ''
-                }`}
-              >
-                {seg.translationStatus === 'done' && seg.translatedText ? (
-                  seg.translatedText
-                ) : seg.translationStatus === 'error' ? (
-                  <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
-                    <span title={seg.translationError}>
-                      翻譯失敗
-                      {seg.translationError ? `（${seg.translationError}）` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onRetryTranslation(seg.id)}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '3px',
-                        color: 'var(--signal-fast)',
-                        fontSize: '0.78rem',
-                      }}
-                    >
-                      <RefreshCw size={12} />
-                      重試
-                    </button>
-                  </span>
-                ) : (
-                  <span className="translation-pending">同步翻譯為{targetLanguage}中⋯</span>
+            {seg.audioRetryPending ? (
+              <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
+                此段語音轉錄失敗
+                <button
+                  type="button"
+                  onClick={() => onRetryTranslation(seg.id)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '3px',
+                    color: 'var(--signal-fast)',
+                    fontSize: '0.78rem',
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  重新轉錄
+                </button>
+              </span>
+            ) : (
+              <>
+                {viewMode !== 'translation' && (
+                  <p className="segment-verbatim">{seg.verbatimText}</p>
                 )}
-              </div>
+
+                {viewMode !== 'verbatim' && (
+                  <div
+                    className={`segment-translation ${
+                      viewMode === 'translation' ? 'is-only' : ''
+                    }`}
+                  >
+                    {seg.translationStatus === 'done' && seg.translatedText ? (
+                      seg.translatedText
+                    ) : seg.translationStatus === 'error' ||
+                      (seg.translationStatus === 'done' && !seg.translatedText) ? (
+                      <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
+                        <span title={seg.translationError}>
+                          翻譯失敗
+                          {seg.translationError ? `（${seg.translationError}）` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onRetryTranslation(seg.id)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                            color: 'var(--signal-fast)',
+                            fontSize: '0.78rem',
+                          }}
+                        >
+                          <RefreshCw size={12} />
+                          重試
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="translation-pending">
+                        同步翻譯為{targetLanguage}中⋯
+                        {phase === 'COMPLETED' && (
+                          <button
+                            type="button"
+                            onClick={() => onRetryTranslation(seg.id)}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '3px',
+                              color: 'var(--signal-fast)',
+                              fontSize: '0.78rem',
+                            }}
+                          >
+                            <RefreshCw size={12} />
+                            重試
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </article>
         ))}
@@ -229,6 +306,18 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
 
         <div ref={bottomRef} />
       </div>
+
+      {isLive && showScrollToLatest && (
+        <button
+          id="btn-scroll-to-latest"
+          type="button"
+          className="scroll-to-latest-btn"
+          onClick={handleScrollToLatest}
+        >
+          <ArrowDown size={14} />
+          回到最新
+        </button>
+      )}
     </section>
   );
 };
