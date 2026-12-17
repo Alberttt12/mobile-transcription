@@ -12,6 +12,7 @@ import {
   type PcmChunkEvent,
 } from './services/audioCapture';
 import {
+  formatTranslationErrorHint,
   ParallelTranslationQueue,
   streamFollowUpAnswer,
   streamStructuredSummary,
@@ -147,10 +148,23 @@ export const App: React.FC = () => {
   const recordingStartAtRef = useRef<number>(0);
   const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const demoTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const phaseRef = useRef<RecorderPhase>(phase);
+  const isDemoSessionRef = useRef<boolean>(isDemoSession);
+  const persistCurrentRecordRef = useRef<
+    (overrides?: Partial<RecordingSessionRecord>) => Promise<void>
+  >(async () => {});
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+
+  useEffect(() => {
+    isDemoSessionRef.current = isDemoSession;
+  }, [isDemoSession]);
 
   useEffect(() => {
     const syncSnapshot = () => {
@@ -251,15 +265,21 @@ export const App: React.FC = () => {
     ]
   );
 
+  useEffect(() => {
+    persistCurrentRecordRef.current = persistCurrentRecord;
+  }, [persistCurrentRecord]);
+
   const enqueueSegmentTranslation = useCallback((seg: TranscriptSegment) => {
     const apiKey = settingsRef.current.apiKey.trim();
     if (!apiKey) return;
     const gen = sessionGenerationRef.current;
 
-    const recentContext = segmentsRef.current
-      .filter((s) => s.id !== seg.id)
-      .slice(-3)
-      .map((s) => s.verbatimText);
+    const segIdx = segmentsRef.current.findIndex((s) => s.id === seg.id);
+    const precedingSegments =
+      segIdx >= 0
+        ? segmentsRef.current.slice(Math.max(0, segIdx - 3), segIdx)
+        : segmentsRef.current.filter((s) => s.id !== seg.id).slice(-3);
+    const recentContext = precedingSegments.map((s) => s.verbatimText);
 
     translationQueueRef.current.enqueue(async () => {
       try {
@@ -268,21 +288,41 @@ export const App: React.FC = () => {
           verbatimText: seg.verbatimText,
           inputLanguage: settingsRef.current.inputLanguage,
           targetLanguage: settingsRef.current.targetLanguage,
+          customVocabulary: settingsRef.current.customVocabulary,
           recentContext,
         });
         if (sessionGenerationRef.current !== gen) return;
         segmentsRef.current = segmentsRef.current.map((item) =>
           item.id === seg.id
-            ? { ...item, translatedText: translated, translationStatus: 'done' }
+            ? {
+                ...item,
+                translatedText: translated,
+                translationStatus: 'done',
+                translationError: undefined,
+              }
             : item
         );
         setSegments([...segmentsRef.current]);
-      } catch {
+        if (phaseRef.current === 'COMPLETED' && !isDemoSessionRef.current) {
+          void persistCurrentRecordRef
+            .current({ segments: [...segmentsRef.current] })
+            .catch(() => {});
+        }
+      } catch (err) {
+        console.warn('[FlashNote] segment translation failed:', err);
         if (sessionGenerationRef.current !== gen) return;
+        const hint = formatTranslationErrorHint(err);
         segmentsRef.current = segmentsRef.current.map((item) =>
-          item.id === seg.id ? { ...item, translationStatus: 'error' } : item
+          item.id === seg.id
+            ? { ...item, translationStatus: 'error', translationError: hint }
+            : item
         );
         setSegments([...segmentsRef.current]);
+        if (phaseRef.current === 'COMPLETED' && !isDemoSessionRef.current) {
+          void persistCurrentRecordRef
+            .current({ segments: [...segmentsRef.current] })
+            .catch(() => {});
+        }
       }
     });
   }, []);
@@ -346,6 +386,9 @@ export const App: React.FC = () => {
             verbatimText,
             translatedText: hasValidTranslation ? result.translatedText : '',
             translationStatus: hasValidTranslation ? 'done' : 'error',
+            ...(!hasValidTranslation
+              ? { translationError: '未能產出目標語言譯文' }
+              : {}),
             detectedLanguage: result.detectedLanguage,
           };
           ecoMetaMapRef.current.set(newSegment.id, { seq, hasOverlapWithPrevious });
@@ -711,6 +754,9 @@ export const App: React.FC = () => {
               verbatimText: recovered.verbatimText,
               translatedText: hasValidTranslation ? recovered.translatedText : '',
               translationStatus: hasValidTranslation ? 'done' : 'error',
+              ...(!hasValidTranslation
+                ? { translationError: '未能產出目標語言譯文' }
+                : {}),
               detectedLanguage: recovered.detectedLanguage,
             };
             segmentsRef.current = [recoveredSeg];
@@ -755,9 +801,27 @@ export const App: React.FC = () => {
 
       const stopToTranscriptMs = Math.round(performance.now() - tStop);
 
+      if (apiKey) {
+        const failedSegs = segmentsRef.current.filter(
+          (s) => s.translationStatus === 'error'
+        );
+        if (failedSegs.length > 0 && failedSegs.length <= 5) {
+          const failedIds = new Set(failedSegs.map((s) => s.id));
+          segmentsRef.current = segmentsRef.current.map((s) =>
+            failedIds.has(s.id)
+              ? { ...s, translationStatus: 'pending', translationError: undefined }
+              : s
+          );
+          setSegments([...segmentsRef.current]);
+          for (const seg of failedSegs) {
+            enqueueSegmentTranslation(seg);
+          }
+        }
+      }
+
       let finalSummary = '';
       await Promise.all([
-        translationQueueRef.current.waitForIdle(2400),
+        translationQueueRef.current.waitForIdle(4500),
         streamStructuredSummary({
           apiKey,
           segments: segmentsRef.current,
@@ -780,6 +844,7 @@ export const App: React.FC = () => {
 
       setSummaryMarkdown(finalSummary);
       setLatencyMetrics(metrics);
+      phaseRef.current = 'COMPLETED';
       setPhase('COMPLETED');
 
       await persistCurrentRecord({
@@ -790,6 +855,7 @@ export const App: React.FC = () => {
         latencyMetrics: metrics,
       });
     } catch (err) {
+      phaseRef.current = 'COMPLETED';
       setPhase('COMPLETED');
       setErrorBanner(
         err instanceof Error ? err.message : '產出總結時發生錯誤，請檢查網路或 API Key。'
@@ -942,13 +1008,32 @@ export const App: React.FC = () => {
       const target = segmentsRef.current.find((s) => s.id === segmentId);
       if (!target) return;
       segmentsRef.current = segmentsRef.current.map((s) =>
-        s.id === segmentId ? { ...s, translationStatus: 'pending' } : s
+        s.id === segmentId
+          ? { ...s, translationStatus: 'pending', translationError: undefined }
+          : s
       );
       setSegments([...segmentsRef.current]);
       enqueueSegmentTranslation(target);
     },
     [enqueueSegmentTranslation]
   );
+
+  const handleRetryAllFailedTranslations = useCallback(() => {
+    const failed = segmentsRef.current.filter(
+      (s) => s.translationStatus === 'error'
+    );
+    if (failed.length === 0) return;
+    const failedIds = new Set(failed.map((s) => s.id));
+    segmentsRef.current = segmentsRef.current.map((s) =>
+      failedIds.has(s.id)
+        ? { ...s, translationStatus: 'pending', translationError: undefined }
+        : s
+    );
+    setSegments([...segmentsRef.current]);
+    for (const seg of failed) {
+      enqueueSegmentTranslation(seg);
+    }
+  }, [enqueueSegmentTranslation]);
 
   const handleAskQuestion = useCallback(
     async (question: string) => {
@@ -1054,18 +1139,30 @@ export const App: React.FC = () => {
   ]);
 
   const handleSelectHistoryRecord = useCallback((rec: RecordingSessionRecord) => {
+    sessionGenerationRef.current += 1;
+    isDemoSessionRef.current = false;
     setIsDemoSession(false);
     setSessionId(rec.id);
     setSessionCreatedAt(rec.createdAt);
     setSessionMode(rec.transcriptionMode ?? 'live');
-    segmentsRef.current = rec.segments;
-    setSegments(rec.segments);
+    const normalizedSegments: TranscriptSegment[] = rec.segments.map((seg) =>
+      seg.translationStatus === 'pending' && !seg.translatedText
+        ? {
+            ...seg,
+            translationStatus: 'error',
+            translationError: '上次未完成翻譯，請點擊重試',
+          }
+        : seg
+    );
+    segmentsRef.current = normalizedSegments;
+    setSegments(normalizedSegments);
     setInterimText('');
     setSummaryMarkdown(rec.summaryMarkdown);
     setChatMessages(rec.chatMessages);
     setElapsedMs(rec.durationMs);
     setLatencyMetrics(rec.latencyMetrics);
     setErrorBanner('');
+    phaseRef.current = 'COMPLETED';
     setPhase('COMPLETED');
     setActiveTab(rec.summaryMarkdown ? 'summary' : 'transcript');
   }, []);
@@ -1308,6 +1405,7 @@ export const App: React.FC = () => {
             viewMode={viewMode}
             onChangeViewMode={setViewMode}
             onRetryTranslation={handleRetryTranslation}
+            onRetryAllFailed={handleRetryAllFailedTranslations}
             onCopyTranscript={async () => {
               const text = segments
                 .map(

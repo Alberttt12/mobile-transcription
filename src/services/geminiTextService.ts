@@ -48,6 +48,201 @@ function reportUsageMetadata(
   }
 }
 
+export function isTransientError(err: unknown): boolean {
+  const e = err as {
+    status?: unknown;
+    code?: unknown;
+    name?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; status?: unknown; message?: unknown };
+  };
+  const rawCode = e?.status ?? e?.code ?? e?.error?.code;
+  const code =
+    rawCode !== undefined && rawCode !== null && rawCode !== ''
+      ? Number(rawCode)
+      : NaN;
+
+  if ([400, 401, 403, 404].includes(code)) {
+    return false;
+  }
+
+  const msg =
+    [
+      e?.message,
+      e?.error?.message,
+      e?.error?.status,
+      typeof err === 'string' ? err : '',
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .join(' ') || String(err ?? '');
+
+  if (/API_KEY_INVALID|PERMISSION_DENIED|INVALID_ARGUMENT/i.test(msg)) {
+    return false;
+  }
+
+  if ([408, 429, 500, 502, 503, 504].includes(code)) {
+    return true;
+  }
+
+  if (e?.name === 'AbortError' || e?.name === 'TimeoutError') {
+    return true;
+  }
+
+  return /\b(408|429|500|502|503|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|DEADLINE_EXCEEDED|high demand|overloaded|rate limit|too many requests|temporarily|try again|failed to fetch|load failed|networkerror|network request failed|fetch failed|timed?\s*out|econnreset|etimedout|socket hang up|connection reset/i.test(
+    msg
+  );
+}
+
+export function formatTranslationErrorHint(err: unknown): string {
+  const e = err as {
+    status?: unknown;
+    code?: unknown;
+    name?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; message?: unknown };
+  };
+  const rawCode = e?.status ?? e?.code ?? e?.error?.code;
+  const code =
+    rawCode !== undefined && rawCode !== null && rawCode !== ''
+      ? Number(rawCode)
+      : NaN;
+  const rawMsg =
+    [e?.message, e?.error?.message, typeof err === 'string' ? err : '']
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .join(' ') || String(err ?? '');
+
+  if (
+    code === 429 ||
+    /\b429\b|RESOURCE_EXHAUSTED|rate limit|too many requests/i.test(rawMsg)
+  ) {
+    return 'API 請求過於頻繁 (429)';
+  }
+  if (
+    code === 503 ||
+    /\b503\b|UNAVAILABLE|overloaded|high demand/i.test(rawMsg)
+  ) {
+    return '模型暫時忙碌 (503)';
+  }
+  if (
+    code === 401 ||
+    code === 403 ||
+    /\b(401|403)\b|API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)
+  ) {
+    return 'API Key 無效或無權限';
+  }
+  if (
+    e?.name === 'AbortError' ||
+    e?.name === 'TimeoutError' ||
+    /timed?\s*out|timeout/i.test(rawMsg)
+  ) {
+    return '翻譯連線逾時';
+  }
+  if (
+    /failed to fetch|load failed|networkerror|network request failed|fetch failed|network/i.test(
+      rawMsg
+    )
+  ) {
+    return '網路連線不穩定';
+  }
+  if (/無法產出有效譯文/.test(rawMsg)) {
+    return '未能產出目標語言譯文';
+  }
+
+  const cleanMsg = rawMsg.replace(/\s+/g, ' ').trim();
+  if (!cleanMsg || cleanMsg === '[object Object]') {
+    return '翻譯請求失敗';
+  }
+  return cleanMsg.length > 48 ? `${cleanMsg.slice(0, 48)}…` : cleanMsg;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  if (timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
+    return promise;
+  }
+  promise.catch(() => {});
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+type GenerateContentReq = Parameters<GoogleGenAI['models']['generateContent']>[0];
+type GenerateContentRes = Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+
+async function generateContentWithRetry(params: {
+  ai: GoogleGenAI;
+  contents: GenerateContentReq['contents'];
+  baseConfig?: GenerateContentReq['config'];
+  attempts: ReadonlyArray<{ model: TrackedModelId; thinkingLevel?: ThinkingLevel }>;
+  timeoutMs: number;
+  retryBaseDelayMs?: number;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
+}): Promise<{ response: GenerateContentRes; model: TrackedModelId }> {
+  const {
+    ai,
+    contents,
+    baseConfig,
+    attempts,
+    timeoutMs,
+    retryBaseDelayMs = 450,
+    onUsage,
+  } = params;
+
+  let lastErr: unknown;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const config: GenerateContentReq['config'] =
+      attempt.thinkingLevel !== undefined
+        ? {
+            ...(baseConfig ?? {}),
+            thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          }
+        : baseConfig !== undefined
+        ? { ...baseConfig }
+        : undefined;
+
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: attempt.model,
+          contents,
+          ...(config !== undefined ? { config } : {}),
+        }),
+        timeoutMs,
+        attempt.model
+      );
+      reportUsageMetadata(attempt.model, getRawUsageMetadata(response), onUsage);
+      return { response, model: attempt.model };
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientError(err) || i === attempts.length - 1) {
+        throw err;
+      }
+      const waitMs =
+        retryBaseDelayMs > 0
+          ? Math.round(retryBaseDelayMs * 2 ** Math.min(i, 3) + Math.random() * 120)
+          : 0;
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function describeSourceLanguageHint(mode?: InputLanguageMode): string {
   switch (mode) {
     case 'en-US':
@@ -105,6 +300,8 @@ export async function transcribeWavFallbackFast(params: {
   customVocabulary?: string;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  retryDelayMs?: number;
+  timeoutMs?: number;
 }): Promise<string> {
   const {
     apiKey,
@@ -113,24 +310,32 @@ export async function transcribeWavFallbackFast(params: {
     customVocabulary,
     clientFactory = createClient,
     onUsage,
+    retryDelayMs = 450,
+    timeoutMs = 20_000,
   } = params;
   const ai = clientFactory(apiKey);
   const languageCodes = inputLanguage ? resolveBcp47LanguageCodes(inputLanguage) : [];
   const vocabTerms = parseCustomVocabularyTerms(customVocabulary);
 
-  const response = await ai.models.generateContent({
-    model: BATCH_TRANSCRIBE_MODEL,
+  const { response } = await generateContentWithRetry({
+    ai,
     contents: [{ inlineData: { mimeType: 'audio/wav', data: wavBase64 } }],
-    config: {
+    baseConfig: {
       audioTranscriptionConfig: {
         mode: AudioTranscriptionConfigMode.VERBATIM,
         ...(languageCodes.length ? { languageCodes } : {}),
         ...(vocabTerms.length ? { customVocabulary: vocabTerms } : {}),
       },
     },
+    attempts: [
+      { model: BATCH_TRANSCRIBE_MODEL },
+      { model: BATCH_TRANSCRIBE_MODEL },
+      { model: BATCH_TRANSCRIBE_MODEL },
+    ],
+    timeoutMs,
+    retryBaseDelayMs: retryDelayMs,
+    onUsage,
   });
-
-  reportUsageMetadata(BATCH_TRANSCRIBE_MODEL, getRawUsageMetadata(response), onUsage);
 
   return extractAudioTranscriptionText(response);
 }
@@ -168,11 +373,30 @@ export interface EcoUtteranceResult {
 
 const HAN_REGEX = /[\u4e00-\u9fff]/g;
 const LATIN_REGEX = /[A-Za-zÀ-ÖØ-öø-ÿ]/g;
+const LATIN_WORD_REGEX = /[A-Za-zÀ-ÖØ-öø-ÿ]+/g;
 const KANA_REGEX = /[\u3040-\u30ff]/g;
 const HANGUL_REGEX = /[\uac00-\ud7af]/g;
 
 function countMatches(str: string, regex: RegExp): number {
   return (str.match(regex) ?? []).length;
+}
+
+function isLowercaseLatinWord(word: string): boolean {
+  return /^[a-zà-öø-ÿ]{2,}$/.test(word);
+}
+
+function isAllCapsAcronym(word: string): boolean {
+  return /^[A-Z]{2,}$/.test(word);
+}
+
+function isShortProperNounSequence(text: string): boolean {
+  if (countMatches(text, HAN_REGEX) > 0) return false;
+  const latinWords = text.match(LATIN_WORD_REGEX) ?? [];
+  return (
+    latinWords.length >= 1 &&
+    latinWords.length <= 4 &&
+    latinWords.every((w) => !isLowercaseLatinWord(w))
+  );
 }
 
 function normalizeForCompare(str: string): string {
@@ -194,37 +418,76 @@ export function needsTranslationRepair(
 
   const srcHan = countMatches(verbatimText, HAN_REGEX);
   const srcLatin = countMatches(verbatimText, LATIN_REGEX);
+  const srcLatinWords = verbatimText.match(LATIN_WORD_REGEX) ?? [];
+  const srcLowercaseLatinWords = srcLatinWords.filter(isLowercaseLatinWord);
   const wordCount = verbatimText.trim().split(/\s+/).filter(Boolean).length;
 
   if (targetLanguage === '繁體中文') {
+    const transHan = countMatches(translatedText, HAN_REGEX);
+    const transLatinWords = translatedText.match(LATIN_WORD_REGEX) ?? [];
+
+    // Already-Chinese code-switched utterances (e.g. "我們用 TypeScript 跟 Kubernetes 部署")
+    if (
+      srcHan >= 2 &&
+      srcLowercaseLatinWords.length <= 2 &&
+      srcHan >= srcLowercaseLatinWords.length * 2
+    ) {
+      return transHan === 0;
+    }
+
+    // Pure all-caps acronym/code phrases (e.g. "API SDK", "OKR KPI")
+    if (
+      srcHan === 0 &&
+      srcLatinWords.length > 0 &&
+      srcLatinWords.every(isAllCapsAcronym)
+    ) {
+      return false;
+    }
+
     const isForeignSource =
       (inputLanguage !== undefined &&
         inputLanguage !== 'auto' &&
         srcHan === 0 &&
         srcLatin >= 4) ||
-      (srcLatin >= 6 && srcLatin > srcHan * 2);
+      (srcLatin >= 6 &&
+        srcLatinWords.length >= 2 &&
+        srcHan < srcLatinWords.length);
 
     if (!isForeignSource || (wordCount <= 1 && srcLatin < 15)) {
       return false;
     }
 
-    const transHan = countMatches(translatedText, HAN_REGEX);
-    const transLatin = countMatches(translatedText, LATIN_REGEX);
-
     if (transHan === 0) return true;
     if (normalizeForCompare(translatedText) === normalizeForCompare(verbatimText)) {
       return true;
     }
-    if (
-      transLatin > 12 &&
-      transHan / Math.max(1, transHan + transLatin) < 0.15
-    ) {
-      return true;
-    }
-    return false;
+
+    const srcWordSet = new Set(srcLatinWords.map((w) => w.toLowerCase()));
+    const echoedWords = transLatinWords.filter((w) =>
+      srcWordSet.has(w.toLowerCase())
+    );
+    const echoedLowercaseWords = echoedWords.filter(isLowercaseLatinWord);
+    const echoedWordRatio =
+      echoedWords.length / Math.max(1, srcLatinWords.length);
+    const hasManyEchoedLowercaseWords =
+      echoedLowercaseWords.length >= 4 &&
+      transHan < echoedLowercaseWords.length * 1.5;
+    const hasOverwhelmingForeignEcho =
+      transLatinWords.length >= 5 &&
+      echoedWordRatio >= 0.7 &&
+      transHan / Math.max(1, transHan + transLatinWords.length) < 0.35;
+
+    return hasManyEchoedLowercaseWords || hasOverwhelmingForeignEcho;
   }
 
   if (targetLanguage === '日本語') {
+    if (
+      srcHan === 0 &&
+      srcLatinWords.length > 0 &&
+      srcLatinWords.every(isAllCapsAcronym)
+    ) {
+      return false;
+    }
     const srcKana = countMatches(verbatimText, KANA_REGEX);
     if (srcLatin >= 6 && srcKana === 0 && srcHan === 0 && wordCount >= 2) {
       const transKana = countMatches(translatedText, KANA_REGEX);
@@ -235,6 +498,13 @@ export function needsTranslationRepair(
   }
 
   if (targetLanguage === '한국어') {
+    if (
+      srcHan === 0 &&
+      srcLatinWords.length > 0 &&
+      srcLatinWords.every(isAllCapsAcronym)
+    ) {
+      return false;
+    }
     const srcHangul = countMatches(verbatimText, HANGUL_REGEX);
     if (srcLatin >= 6 && srcHangul === 0 && wordCount >= 2) {
       return countMatches(translatedText, HANGUL_REGEX) === 0;
@@ -421,6 +691,8 @@ export async function transcribeAndTranslateWavEco(params: {
   overlapFromPrevious?: boolean;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  retryDelayMs?: number;
+  timeoutMs?: number;
 }): Promise<EcoUtteranceResult> {
   const {
     apiKey,
@@ -432,8 +704,11 @@ export async function transcribeAndTranslateWavEco(params: {
     overlapFromPrevious = false,
     clientFactory,
     onUsage,
+    retryDelayMs = 450,
+    timeoutMs,
   } = params;
 
+  const wavTimeoutMs = timeoutMs ?? 20_000;
   const ai = clientFactory ? clientFactory(apiKey) : createClient(apiKey);
   const langHintStr = describeSourceLanguageHint(inputLanguage);
   const langHint = langHintStr ? `\n主要語音語言提示：${langHintStr}。` : '';
@@ -463,49 +738,96 @@ export async function transcribeAndTranslateWavEco(params: {
 1. "verbatim"：從頭到尾完整、忠實地轉錄音訊中聽到的每一個字詞（包含句首與句尾的短字、連接詞、冠詞、介系詞與輕聲收尾詞，切勿省略或截斷），保留說話者的原語言文字與專有名詞拼寫。僅當整段音訊完全只有背景雜音、呼吸聲、咳嗽或靜音而無任何可辨識人聲詞彙時，才回傳 {"verbatim": "", "translation": "", "language": ""}。
 2. "translation"：${translationRule}${langHint}${vocabHint}${contextBlock}`;
 
-  const response = await ai.models.generateContent({
-    model: FAST_TEXT_MODEL,
-    contents: [
-      {
-        inlineData: {
-          mimeType: 'audio/wav',
-          data: wavBase64,
-        },
-      },
-      {
-        text: prompt,
-      },
-    ],
-    config: {
-      responseMimeType: 'application/json',
-      responseJsonSchema: {
-        type: 'object',
-        properties: {
-          verbatim: {
-            type: 'string',
-            description:
-              'Exact verbatim transcript in the original spoken language; empty string if silence/noise only.',
-          },
-          translation: {
-            type: 'string',
-            description: `Complete natural translation strictly in ${targetLanguage}. Never echo or leave foreign source sentences untranslated.`,
-          },
-          language: {
-            type: 'string',
-            description: 'BCP-47 language code such as de-DE, en-US, or cmn-Hant-TW.',
+  let parsed: EcoUtteranceResult;
+  try {
+    const { response } = await generateContentWithRetry({
+      ai,
+      contents: [
+        {
+          inlineData: {
+            mimeType: 'audio/wav',
+            data: wavBase64,
           },
         },
-        required: ['verbatim', 'translation', 'language'],
+        {
+          text: prompt,
+        },
+      ],
+      baseConfig: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: {
+          type: 'object',
+          properties: {
+            verbatim: {
+              type: 'string',
+              description:
+                'Exact verbatim transcript in the original spoken language; empty string if silence/noise only.',
+            },
+            translation: {
+              type: 'string',
+              description: `Complete natural translation strictly in ${targetLanguage}. Never echo or leave foreign source sentences untranslated.`,
+            },
+            language: {
+              type: 'string',
+              description: 'BCP-47 language code such as de-DE, en-US, or cmn-Hant-TW.',
+            },
+          },
+          required: ['verbatim', 'translation', 'language'],
+        },
       },
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
-      },
-    },
-  });
+      attempts: [
+        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      ],
+      timeoutMs: wavTimeoutMs,
+      retryBaseDelayMs: retryDelayMs,
+      onUsage,
+    });
+    parsed = parseEcoUtteranceJson(response.text ?? '');
+  } catch (err) {
+    if (!isTransientError(err)) {
+      throw err;
+    }
+    const fallbackVerbatim = await transcribeWavFallbackFast({
+      apiKey,
+      wavBase64,
+      inputLanguage,
+      customVocabulary,
+      clientFactory,
+      onUsage,
+      retryDelayMs,
+      timeoutMs: wavTimeoutMs,
+    });
+    if (!fallbackVerbatim) {
+      return { verbatimText: '', translatedText: '' };
+    }
+    try {
+      const fallbackTranslated = await translateUtteranceFast({
+        apiKey,
+        verbatimText: fallbackVerbatim,
+        inputLanguage,
+        targetLanguage,
+        customVocabulary,
+        recentContext,
+        clientFactory,
+        onUsage,
+        retryDelayMs,
+        timeoutMs,
+      });
+      return {
+        verbatimText: fallbackVerbatim,
+        translatedText: fallbackTranslated,
+      };
+    } catch {
+      return {
+        verbatimText: fallbackVerbatim,
+        translatedText: '',
+        translationFailed: true,
+      };
+    }
+  }
 
-  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
-
-  const parsed = parseEcoUtteranceJson(response.text ?? '');
   if (!parsed.verbatimText) {
     return parsed;
   }
@@ -524,17 +846,23 @@ export async function transcribeAndTranslateWavEco(params: {
         verbatimText: parsed.verbatimText,
         inputLanguage,
         targetLanguage,
+        customVocabulary,
         recentContext,
         clientFactory,
         onUsage,
+        retryDelayMs,
+        timeoutMs,
       });
       if (
-        !needsTranslationRepair(
+        repaired &&
+        (!needsTranslationRepair(
           parsed.verbatimText,
           repaired,
           targetLanguage,
           inputLanguage
-        )
+        ) ||
+          (targetLanguage === '繁體中文' &&
+            isShortProperNounSequence(parsed.verbatimText)))
       ) {
         return {
           ...parsed,
@@ -557,30 +885,49 @@ export async function transcribeAndTranslateWavEco(params: {
 /**
  * Translates a single finalized utterance into polished TargetLanguage (default: 繁體中文)
  * while recording is still active, using preceding utterances for terminology consistency.
- * Retries once with a strict prompt if the model echoes foreign source text instead of translating.
+ * Retries transient errors (with model fallback) and escalates stubborn source-language echoes.
  */
 export async function translateUtteranceFast(params: {
   apiKey: string;
   verbatimText: string;
   inputLanguage?: InputLanguageMode;
   targetLanguage: TargetLanguage;
+  customVocabulary?: string;
   recentContext: string[];
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  retryDelayMs?: number;
+  timeoutMs?: number;
 }): Promise<string> {
   const {
     apiKey,
     verbatimText,
     inputLanguage,
     targetLanguage,
+    customVocabulary,
     recentContext,
     clientFactory = createClient,
     onUsage,
+    retryDelayMs = 450,
+    timeoutMs = 12_000,
   } = params;
+
+  const trimmedSource = verbatimText.trim();
+  if (!trimmedSource) {
+    return '';
+  }
+  if (!/[\p{L}]/u.test(trimmedSource)) {
+    return trimmedSource;
+  }
+
   const ai = clientFactory(apiKey);
 
   const sourceHint = describeSourceLanguageHint(inputLanguage);
   const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
+
+  const vocabHint = customVocabulary?.trim()
+    ? `專有名詞詞庫參考（請保留正確專有名詞拼寫或使用慣用譯法）：${customVocabulary.trim()}\n\n`
+    : '';
 
   const contextBlock =
     recentContext.length > 0
@@ -592,54 +939,58 @@ export async function translateUtteranceFast(params: {
 
   const langInstruction =
     targetLanguage === '繁體中文'
-      ? `請將下方「當前語音原句」${sourceClause}完整翻譯為自然、通順的台灣慣用繁體中文。即使原句很長或只講到半句，也必須完全翻成繁體中文，嚴禁直接複製外語原文。若原句包含口語贅詞（如 um, uh, äh, ähm, also）請自動濾除，並精準處理學術或專業術語。只輸出中文譯文，不要加任何解釋或引號。`
-      : `Translate the "Current Utterance"${sourceClause} below completely and naturally into ${targetLanguage}, even if it is a long or incomplete clause. Never echo the source language untranslated; remove spoken filler words while preserving technical proper nouns. Output ONLY the ${targetLanguage} text with no quotes or explanation.`;
+      ? `請將下方「當前語音原句」${sourceClause}完整翻譯為自然、通順的台灣慣用繁體中文。即使原句很長、只講到半句、或僅為簡短語氣詞/猶豫詞（例如 um, uh, ähm, mhm），也必須輸出簡短自然的台灣繁體中文（如「嗯⋯」「好的」），切勿回傳空白字串，更嚴禁直接複製外語原文。若原句包含主體內容與口語贅詞（如 um, uh, äh, ähm, also）請自動濾除贅詞，並精準處理學術或專業術語。只輸出中文譯文，不要加任何解釋或引號。`
+      : `Translate the "Current Utterance"${sourceClause} below completely and naturally into ${targetLanguage}, even if it is a long or incomplete clause. Never echo the source language untranslated and never return an empty string (even for brief filler words or backchannels, output a brief natural equivalent in ${targetLanguage}); remove spoken filler words when translating full phrases while preserving technical proper nouns. Output ONLY the ${targetLanguage} text with no quotes or explanation.`;
 
-  const response = await ai.models.generateContent({
-    model: FAST_TEXT_MODEL,
-    contents: `${langInstruction}\n\n${contextBlock}當前語音原句：\n${verbatimText}`,
-    config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
-      },
-    },
+  const { response } = await generateContentWithRetry({
+    ai,
+    contents: `${langInstruction}\n\n${vocabHint}${contextBlock}當前語音原句：\n${trimmedSource}`,
+    attempts: [
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
+    ],
+    timeoutMs,
+    retryBaseDelayMs: retryDelayMs,
+    onUsage,
   });
-
-  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(response), onUsage);
 
   const candidate = (response.text ?? '').trim();
   if (
     candidate &&
-    !needsTranslationRepair(verbatimText, candidate, targetLanguage, inputLanguage)
+    !needsTranslationRepair(trimmedSource, candidate, targetLanguage, inputLanguage)
   ) {
     return candidate;
   }
 
   const strictPrompt =
     targetLanguage === '繁體中文'
-      ? `【強制翻譯任務】請將以下${sourceHint || '外語'}句子完整翻譯成「台灣繁體中文」，禁止保留原文不翻或輸出外語句子。即使原文只是半句或很長的從句，也必須完整翻成繁體中文，只輸出中文譯文：\n\n${verbatimText}`
-      : `STRICT TRANSLATION TASK: Translate the following text completely into ${targetLanguage}. Do NOT echo the source language even if it is a long or incomplete clause. Output ONLY the ${targetLanguage} translation:\n\n${verbatimText}`;
+      ? `【強制翻譯任務】請將以下${sourceHint || '外語'}句子完整翻譯成「台灣繁體中文」，禁止保留原文不翻、輸出外語句子或回傳空白字串。即使原文只是半句、語氣詞或很長的從句，也必須完整翻成繁體中文，只輸出中文譯文：\n\n${trimmedSource}`
+      : `STRICT TRANSLATION TASK: Translate the following text completely into ${targetLanguage}. Do NOT echo the source language and do NOT return an empty string even if it is a long, incomplete, or brief clause. Output ONLY the ${targetLanguage} translation:\n\n${trimmedSource}`;
 
-  const retryResponse = await ai.models.generateContent({
-    model: FAST_TEXT_MODEL,
+  const { response: retryResponse } = await generateContentWithRetry({
+    ai,
     contents: strictPrompt,
-    config: {
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
-      },
-    },
+    attempts: [
+      { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.LOW },
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+    ],
+    timeoutMs,
+    retryBaseDelayMs: retryDelayMs,
+    onUsage,
   });
-
-  reportUsageMetadata(FAST_TEXT_MODEL, getRawUsageMetadata(retryResponse), onUsage);
 
   const repaired = (retryResponse.text ?? '').trim();
   if (
-    !repaired ||
-    needsTranslationRepair(verbatimText, repaired, targetLanguage, inputLanguage)
+    repaired &&
+    (!needsTranslationRepair(trimmedSource, repaired, targetLanguage, inputLanguage) ||
+      (targetLanguage === '繁體中文' && isShortProperNounSequence(trimmedSource)))
   ) {
-    throw new Error('無法產出有效譯文，請點擊重試');
+    return repaired;
   }
-  return repaired;
+  throw new Error('無法產出有效譯文，請點擊重試');
 }
 
 /**
@@ -689,21 +1040,25 @@ export class ParallelTranslationQueue {
     if (this.activeCount === 0 && this.queue.length === 0) {
       return;
     }
-    await Promise.race([
-      new Promise<void>((resolve) => {
-        this.idleResolvers.push(resolve);
-      }),
-      new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
-    ]);
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== undefined) {
+          clearTimeout(timerId);
+        }
+        const idx = this.idleResolvers.indexOf(done);
+        if (idx !== -1) {
+          this.idleResolvers.splice(idx, 1);
+        }
+        resolve();
+      };
+      this.idleResolvers.push(done);
+      timerId = setTimeout(done, maxWaitMs);
+    });
   }
-}
-
-function isTransientError(err: unknown): boolean {
-  const e = err as { status?: unknown; code?: unknown; message?: unknown };
-  const code = Number(e?.status ?? e?.code);
-  if ([429, 500, 502, 503, 504].includes(code)) return true;
-  const msg = String(e?.message ?? err);
-  return /\b(429|500|502|503|504)\b|UNAVAILABLE|high demand|overloaded/i.test(msg);
 }
 
 /**

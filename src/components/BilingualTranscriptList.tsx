@@ -20,6 +20,7 @@ interface BilingualTranscriptListProps {
   viewMode: TranscriptViewMode;
   onChangeViewMode: (mode: TranscriptViewMode) => void;
   onRetryTranslation: (segmentId: string) => void;
+  onRetryAllFailed?: () => void;
   onCopyTranscript: () => void;
 }
 
@@ -35,10 +36,12 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
   viewMode,
   onChangeViewMode,
   onRetryTranslation,
+  onRetryAllFailed,
   onCopyTranscript,
 }) => {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const isLive = phase === 'CONNECTING' || phase === 'RECORDING';
+  const failedCount = segments.filter((s) => s.translationStatus === 'error').length;
 
   useEffect(() => {
     if (isLive && bottomRef.current) {
@@ -135,18 +138,38 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
           </button>
         </div>
 
-        {segments.length > 0 && (
-          <button
-            id="btn-copy-transcript"
-            type="button"
-            className="icon-btn"
-            style={{ height: '32px', fontSize: '0.76rem' }}
-            onClick={onCopyTranscript}
-          >
-            <Copy size={13} />
-            複製逐字稿
-          </button>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+          {failedCount > 0 && !isLive && onRetryAllFailed && (
+            <button
+              id="btn-retry-all-failed"
+              type="button"
+              className="icon-btn"
+              style={{
+                height: '32px',
+                fontSize: '0.76rem',
+                color: 'var(--signal-amber)',
+                borderColor: 'hsla(38, 92%, 56%, 0.35)',
+              }}
+              onClick={onRetryAllFailed}
+            >
+              <RefreshCw size={12} />
+              重試失敗 ({failedCount})
+            </button>
+          )}
+
+          {segments.length > 0 && (
+            <button
+              id="btn-copy-transcript"
+              type="button"
+              className="icon-btn"
+              style={{ height: '32px', fontSize: '0.76rem' }}
+              onClick={onCopyTranscript}
+            >
+              <Copy size={13} />
+              複製逐字稿
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="segment-list">
@@ -170,8 +193,11 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
                 {seg.translationStatus === 'done' && seg.translatedText ? (
                   seg.translatedText
                 ) : seg.translationStatus === 'error' ? (
-                  <span className="translation-pending">
-                    翻譯失敗
+                  <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
+                    <span title={seg.translationError}>
+                      翻譯失敗
+                      {seg.translationError ? `（${seg.translationError}）` : ''}
+                    </span>
                     <button
                       type="button"
                       onClick={() => onRetryTranslation(seg.id)}

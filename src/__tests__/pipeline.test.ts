@@ -13,7 +13,10 @@ import {
   PreConnectRingBuffer,
 } from '../services/audioCapture';
 import {
+  BATCH_TRANSCRIBE_MODEL,
   FAST_TEXT_MODEL,
+  formatTranslationErrorHint,
+  isTransientError,
   needsTranslationRepair,
   ParallelTranslationQueue,
   parseEcoUtteranceJson,
@@ -1264,5 +1267,463 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     expect(prompts[0]).not.toContain('切勿重複輸出前文');
     expect(prompts[1]).not.toContain('0.4 秒與上一句尾端重疊');
     expect(prompts[2]).not.toContain('0.4 秒與上一句尾端重疊');
+  });
+});
+
+describe('Per-Utterance Translation Resilience, Error Classification & Live Reconnect', () => {
+  it('isTransientError distinguishes transient overload/network faults from permanent auth/client errors', () => {
+    expect(isTransientError({ status: 429, message: 'Too Many Requests' })).toBe(true);
+    expect(isTransientError({ status: 500, message: 'Internal error' })).toBe(true);
+    expect(isTransientError({ status: 502, message: 'Bad Gateway' })).toBe(true);
+    expect(isTransientError({ status: 503, message: 'Service Unavailable' })).toBe(true);
+    expect(isTransientError({ status: 504, message: 'Gateway Timeout' })).toBe(true);
+    expect(isTransientError({ error: { code: 503, status: 'UNAVAILABLE' } })).toBe(true);
+    expect(isTransientError(new Error('RESOURCE_EXHAUSTED: quota exceeded temporarily'))).toBe(
+      true
+    );
+    expect(isTransientError(new Error('TypeError: Failed to fetch'))).toBe(true);
+    expect(isTransientError(new Error('Load failed'))).toBe(true);
+    expect(isTransientError(new Error('gemini-3.5-flash-lite timed out after 12000ms'))).toBe(
+      true
+    );
+
+    expect(isTransientError({ status: 400, message: 'Invalid argument' })).toBe(false);
+    expect(isTransientError({ status: 401, message: 'Unauthorized' })).toBe(false);
+    expect(isTransientError({ status: 403, message: 'Forbidden' })).toBe(false);
+    expect(isTransientError(new Error('API_KEY_INVALID'))).toBe(false);
+    expect(isTransientError({ error: { code: 403, status: 'PERMISSION_DENIED' } })).toBe(
+      false
+    );
+
+    expect(formatTranslationErrorHint({ status: 429 })).toContain('429');
+    expect(formatTranslationErrorHint({ status: 503 })).toContain('503');
+    expect(formatTranslationErrorHint({ status: 403 })).toContain('API Key');
+    expect(formatTranslationErrorHint(new Error('Failed to fetch'))).toContain('網路');
+  });
+
+  it('translateUtteranceFast retries transient 503/429/network errors and falls back to SUMMARY_AND_QA_MODEL (LOW), crediting actual succeeded model', async () => {
+    const calls: Array<{ model: string; thinkingLevel?: unknown }> = [];
+    const usageDeltas: Array<{ model: string; inputTokens: number; outputTokens: number }> =
+      [];
+
+    // Case 1: Recovers on Flash-Lite after 2 transient errors (503 + Failed to fetch)
+    let case1Attempt = 0;
+    const recoverClient = {
+      models: {
+        generateContent: async (req: {
+          model: string;
+          config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+        }) => {
+          case1Attempt++;
+          calls.push({
+            model: req.model,
+            thinkingLevel: req.config?.thinkingConfig?.thinkingLevel,
+          });
+          if (case1Attempt === 1) {
+            throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+          }
+          if (case1Attempt === 2) {
+            throw new Error('Failed to fetch');
+          }
+          return {
+            text: '這是重試後成功的翻譯。',
+            usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 12 },
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const recovered = await translateUtteranceFast({
+      apiKey: 'test-key',
+      verbatimText: 'This translation succeeded after retries.',
+      inputLanguage: 'en-US',
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      retryDelayMs: 0,
+      clientFactory: () => recoverClient,
+      onUsage: (d) =>
+        usageDeltas.push({
+          model: d.model,
+          inputTokens: d.inputTokens,
+          outputTokens: d.outputTokens,
+        }),
+    });
+
+    expect(recovered).toBe('這是重試後成功的翻譯。');
+    expect(calls).toHaveLength(3);
+    expect(calls.every((c) => c.model === FAST_TEXT_MODEL)).toBe(true);
+    expect(usageDeltas[0]?.model).toBe(FAST_TEXT_MODEL);
+
+    // Case 2: Flash-Lite fails all 3 attempts -> falls back to SUMMARY_AND_QA_MODEL (ThinkingLevel.LOW)
+    const fallbackCalls: Array<{ model: string; thinkingLevel?: unknown }> = [];
+    const fallbackUsage: Array<{ model: string }> = [];
+    const fallbackClient = {
+      models: {
+        generateContent: async (req: {
+          model: string;
+          config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+        }) => {
+          fallbackCalls.push({
+            model: req.model,
+            thinkingLevel: req.config?.thinkingConfig?.thinkingLevel,
+          });
+          if (req.model === FAST_TEXT_MODEL) {
+            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+          }
+          return {
+            text: '由備援模型完成的繁體中文翻譯。',
+            usageMetadata: { promptTokenCount: 60, candidatesTokenCount: 18 },
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const fallbackTranslated = await translateUtteranceFast({
+      apiKey: 'test-key',
+      verbatimText: 'Fallback to hydrogen when flash-lite is overloaded.',
+      inputLanguage: 'en-US',
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      retryDelayMs: 0,
+      clientFactory: () => fallbackClient,
+      onUsage: (d) => fallbackUsage.push({ model: d.model }),
+    });
+
+    expect(fallbackTranslated).toBe('由備援模型完成的繁體中文翻譯。');
+    expect(fallbackCalls.map((c) => c.model)).toEqual([
+      FAST_TEXT_MODEL,
+      FAST_TEXT_MODEL,
+      FAST_TEXT_MODEL,
+      SUMMARY_AND_QA_MODEL,
+    ]);
+    expect(fallbackCalls[3]?.thinkingLevel).toBe(ThinkingLevel.LOW);
+    expect(fallbackUsage).toEqual([{ model: SUMMARY_AND_QA_MODEL }]);
+  });
+
+  it('translateUtteranceFast escalates strict echo repair to SUMMARY_AND_QA_MODEL, handles punctuation/numbers, and accepts short proper nouns', async () => {
+    const escalatedCalls: Array<{ model: string; thinkingLevel?: unknown }> = [];
+    const germanLong =
+      'Obwohl wir die Architektur unter hoher Last ausführlich getestet haben';
+    const escalateClient = {
+      models: {
+        generateContent: async (req: {
+          model: string;
+          config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+        }) => {
+          escalatedCalls.push({
+            model: req.model,
+            thinkingLevel: req.config?.thinkingConfig?.thinkingLevel,
+          });
+          if (req.model === FAST_TEXT_MODEL) {
+            return { text: germanLong };
+          }
+          return { text: '儘管我們已在高負載下詳細測試過該架構' };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const escalated = await translateUtteranceFast({
+      apiKey: 'test-key',
+      verbatimText: germanLong,
+      inputLanguage: 'de-DE',
+      targetLanguage: '繁體中文',
+      recentContext: [],
+      retryDelayMs: 0,
+      clientFactory: () => escalateClient,
+    });
+    expect(escalated).toBe('儘管我們已在高負載下詳細測試過該架構');
+    expect(escalatedCalls).toEqual([
+      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
+    ]);
+
+    // Pure punctuation / numbers bypass API calls cleanly
+    let apiCallsOnNonLexical = 0;
+    const countingClient = {
+      models: {
+        generateContent: async () => {
+          apiCallsOnNonLexical++;
+          return { text: '' };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    expect(
+      await translateUtteranceFast({
+        apiKey: 'test-key',
+        verbatimText: '2026-12-17 ... 100%',
+        targetLanguage: '繁體中文',
+        recentContext: [],
+        clientFactory: () => countingClient,
+      })
+    ).toBe('2026-12-17 ... 100%');
+    expect(apiCallsOnNonLexical).toBe(0);
+
+    // Untranslatable short proper-noun sequences do not fail even when model preserves original name
+    const properNounClient = {
+      models: {
+        generateContent: async (req: { model: string }) => ({
+          text: req.model === FAST_TEXT_MODEL ? 'Tobias Weber' : 'Tobias Weber',
+        }),
+      },
+    } as unknown as GoogleGenAI;
+
+    expect(
+      await translateUtteranceFast({
+        apiKey: 'test-key',
+        verbatimText: 'Tobias Weber',
+        inputLanguage: 'de-DE',
+        targetLanguage: '繁體中文',
+        recentContext: [],
+        retryDelayMs: 0,
+        clientFactory: () => properNounClient,
+      })
+    ).toBe('Tobias Weber');
+
+    const brandClient = {
+      models: {
+        generateContent: async () => ({ text: 'OpenAI GPT-4o' }),
+      },
+    } as unknown as GoogleGenAI;
+
+    expect(
+      await translateUtteranceFast({
+        apiKey: 'test-key',
+        verbatimText: 'OpenAI GPT-4o',
+        inputLanguage: 'en-US',
+        targetLanguage: '繁體中文',
+        recentContext: [],
+        retryDelayMs: 0,
+        clientFactory: () => brandClient,
+      })
+    ).toBe('OpenAI GPT-4o');
+  });
+
+  it('needsTranslationRepair accepts code-switched Chinese, multi-proper-noun translations, and acronyms while still catching echoes', () => {
+    // Code-switched Chinese + English technical terms
+    expect(
+      needsTranslationRepair(
+        '我們用 TypeScript 跟 Kubernetes 部署',
+        '我們用 TypeScript 跟 Kubernetes 部署',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+    expect(
+      needsTranslationRepair(
+        '這個 API endpoint 的 latency 太高了',
+        '這個 API 端點的延遲太高了',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+    expect(
+      needsTranslationRepair(
+        'Gemini Transcribe Live 很準',
+        'Gemini Transcribe Live 很準',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+
+    // Valid Chinese translations preserving multiple Latin proper nouns (>12 Latin chars)
+    expect(
+      needsTranslationRepair(
+        'This is Gemini Transcribe Live 1.',
+        '這是 Gemini Transcribe Live 1。',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+    expect(
+      needsTranslationRepair(
+        'We use Kubernetes, Prometheus, and OpenTelemetry.',
+        '我們使用 Kubernetes、Prometheus 和 OpenTelemetry。',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+    expect(
+      needsTranslationRepair(
+        'ChatGPT and Claude',
+        'ChatGPT 和 Claude',
+        '繁體中文',
+        'en-US'
+      )
+    ).toBe(false);
+    expect(
+      needsTranslationRepair(
+        'Dr. Alexander Schmidt at Fraunhofer Institute.',
+        'Fraunhofer Institute 的 Alexander Schmidt 博士。',
+        '繁體中文',
+        'de-DE'
+      )
+    ).toBe(false);
+
+    // All-caps acronyms
+    expect(needsTranslationRepair('API SDK', 'API SDK', '繁體中文', 'en-US')).toBe(
+      false
+    );
+
+    // Still catches echoes & partial echoes & empty outputs
+    const germanClause =
+      'Wenn wir über die Architektur sprechen und das System skalieren';
+    expect(
+      needsTranslationRepair(germanClause, `對 ${germanClause}`, '繁體中文', 'de-DE')
+    ).toBe(true);
+    expect(
+      needsTranslationRepair(
+        germanClause,
+        '當我們討論 Architektur sprechen und das System skalieren',
+        '繁體中文',
+        'de-DE'
+      )
+    ).toBe(true);
+    expect(needsTranslationRepair(germanClause, '', '繁體中文', 'de-DE')).toBe(true);
+  });
+
+  it('transcribeAndTranslateWavEco retries transient 503 errors and falls back to gemini-transcribe-1 + translateUtteranceFast', async () => {
+    const wav = encodePcmChunksToWavBase64([new Int16Array(160)], 16000);
+
+    // Case 1: Transient 503 on first Eco attempt, recovers on second
+    let ecoAttempts = 0;
+    const retryEcoClient = {
+      models: {
+        generateContent: async () => {
+          ecoAttempts++;
+          if (ecoAttempts === 1) {
+            throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+          }
+          return {
+            text: JSON.stringify({
+              verbatim: 'Hello from eco retry.',
+              translation: '來自省額度重試的問候。',
+              language: 'en-US',
+            }),
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const ecoRes = await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: wav,
+      inputLanguage: 'en-US',
+      targetLanguage: '繁體中文',
+      retryDelayMs: 0,
+      clientFactory: () => retryEcoClient,
+    });
+    expect(ecoAttempts).toBe(2);
+    expect(ecoRes.verbatimText).toBe('Hello from eco retry.');
+    expect(ecoRes.translatedText).toBe('來自省額度重試的問候。');
+
+    // Case 2: Flash-Lite fails all 3 Eco attempts with 503 -> falls back to gemini-transcribe-1 + hydrogen translate
+    const modelsCalled: string[] = [];
+    const fallbackEcoClient = {
+      models: {
+        generateContent: async (req: { model: string }) => {
+          modelsCalled.push(req.model);
+          if (req.model === FAST_TEXT_MODEL) {
+            throw Object.assign(new Error('503 overloaded'), { status: 503 });
+          }
+          if (req.model === BATCH_TRANSCRIBE_MODEL) {
+            return { text: 'Spoken fallback sentence.' };
+          }
+          return { text: '已透過備援轉錄並完成翻譯。' };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const fallbackRes = await transcribeAndTranslateWavEco({
+      apiKey: 'test-key',
+      wavBase64: wav,
+      inputLanguage: 'en-US',
+      targetLanguage: '繁體中文',
+      retryDelayMs: 0,
+      clientFactory: () => fallbackEcoClient,
+    });
+
+    expect(fallbackRes.verbatimText).toBe('Spoken fallback sentence.');
+    expect(fallbackRes.translatedText).toBe('已透過備援轉錄並完成翻譯。');
+    expect(fallbackRes.translationFailed).toBeUndefined();
+    expect(modelsCalled).toContain(BATCH_TRANSCRIBE_MODEL);
+    expect(modelsCalled).toContain(SUMMARY_AND_QA_MODEL);
+  });
+
+  it('GeminiLiveTranscriber buffers PCM chunks on unexpected close and retries failed reconnect before succeeding', async () => {
+    const capturedCallbacks: LiveCallbacks[] = [];
+    const sentInputsBySocket: Array<Array<Record<string, unknown>>> = [];
+    let connectAttempt = 0;
+
+    const mockClient = {
+      live: {
+        connect: async (params: { callbacks: LiveCallbacks }) => {
+          connectAttempt++;
+          if (connectAttempt === 2) {
+            throw new Error('Transient reconnect error');
+          }
+          const socketIdx = capturedCallbacks.length;
+          capturedCallbacks.push(params.callbacks);
+          const sent: Array<Record<string, unknown>> = [];
+          sentInputsBySocket.push(sent);
+
+          const session = {
+            setupComplete: { sessionId: `reconn-sess-${socketIdx}` },
+            sendRealtimeInput: (payload: Record<string, unknown>) => {
+              sent.push(payload);
+            },
+            close: () => {},
+          } as unknown as Session;
+
+          queueMicrotask(() => {
+            params.callbacks.onopen?.();
+            params.callbacks.onmessage({
+              setupComplete: { sessionId: `reconn-sess-${socketIdx}` },
+            } as unknown as LiveServerMessage);
+          });
+
+          return session;
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const errors: Error[] = [];
+    const transcriber = new GeminiLiveTranscriber({
+      apiKey: 'test-key',
+      clientFactory: () => mockClient,
+      callbacks: {
+        onSetupReady: () => {},
+        onInterimTranscript: () => {},
+        onFinalSegment: () => {},
+        onError: (err) => errors.push(err),
+      },
+    });
+
+    await transcriber.connect();
+    expect(capturedCallbacks).toHaveLength(1);
+
+    // Unexpected socket drop on socket 0; reconnect attempt #1 (connectAttempt=2) fails, attempt #2 (connectAttempt=3) succeeds
+    capturedCallbacks[0].onclose?.({ reason: '1006 abnormal' } as CloseEvent);
+
+    // Chunk sent immediately while socket is reconnecting must be buffered, NOT sent to dead socket 0
+    transcriber.sendPcmChunk('BUFFERED_DURING_DROP', 0.25);
+    expect(
+      sentInputsBySocket[0].some(
+        (p) => (p.audio as { data?: string } | undefined)?.data === 'BUFFERED_DURING_DROP'
+      )
+    ).toBe(false);
+
+    // Wait for 500ms retry delay + microtask setupComplete
+    await new Promise((r) => setTimeout(r, 620));
+
+    expect(errors).toHaveLength(0);
+    expect(capturedCallbacks).toHaveLength(2);
+    expect(
+      sentInputsBySocket[1].some(
+        (p) => (p.audio as { data?: string } | undefined)?.data === 'BUFFERED_DURING_DROP'
+      )
+    ).toBe(true);
+
+    transcriber.close();
   });
 });

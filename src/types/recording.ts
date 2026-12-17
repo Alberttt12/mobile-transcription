@@ -20,6 +20,7 @@ export interface TranscriptSegment {
   verbatimText: string;
   translatedText: string;
   translationStatus: 'pending' | 'done' | 'error';
+  translationError?: string;
   detectedLanguage?: string;
 }
 

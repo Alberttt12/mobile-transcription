@@ -395,6 +395,8 @@ export class GeminiLiveTranscriber {
                   !this.isRotating &&
                   this.activeSession === openedSession
                 ) {
+                  this.isActiveSetupComplete = false;
+                  this.activeSession = null;
                   void this.hotSwapSession('偵測到連線重置，正在無縫續連⋯');
                 }
               },
@@ -509,8 +511,35 @@ export class GeminiLiveTranscriber {
     const retiringSession = this.activeSession;
     const retiringTracker = this.activeUsageTracker;
     try {
-      const { session: nextSession, usageTracker: nextTracker } =
-        await this.openConfiguredSession(false);
+      const retryDelaysMs = [500, 1500];
+      let nextConn: { session: Session; usageTracker: LiveSocketUsageTracker } | null =
+        null;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        if (this.isStopping) return;
+        try {
+          nextConn = await this.openConfiguredSession(false);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < retryDelaysMs.length && !this.isStopping) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+          }
+        }
+      }
+      if (!nextConn) {
+        throw lastErr instanceof Error ? lastErr : new Error('長錄音自動續連失敗');
+      }
+      if (this.isStopping) {
+        try {
+          nextConn.session.close();
+        } catch {
+          // Ignore close error if stopping
+        }
+        return;
+      }
+
+      const { session: nextSession, usageTracker: nextTracker } = nextConn;
       this.activeSession = nextSession;
       this.activeUsageTracker = nextTracker;
       this.isActiveSetupComplete = true;
