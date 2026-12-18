@@ -1,11 +1,15 @@
-export type ActiveTrackedModelId =
+export type DefaultActiveModelId =
   | 'gemini-transcribe-live-1'
   | 'gemini-transcribe-1'
   | 'gemini-3.5-flash-lite'
-  | 'gemini-4-hydrogen';
+  | 'gemini-helium';
 
-/** Retired model kept so historical ledgers retain their original cost. */
-export type LegacyTrackedModelId = 'gemini-3.5-transcribe-live';
+export type ActiveTrackedModelId = DefaultActiveModelId | (string & {});
+
+/** Retired models kept so historical ledgers retain their original cost and labels. */
+export type LegacyTrackedModelId =
+  | 'gemini-3.5-transcribe-live'
+  | 'gemini-4-hydrogen';
 
 export type TrackedModelId = ActiveTrackedModelId | LegacyTrackedModelId;
 
@@ -23,7 +27,7 @@ export interface ModelPricingRate {
   outputPerMillionUsd: number;
 }
 
-export type ModelPricingMap = Record<TrackedModelId, ModelPricingRate>;
+export type ModelPricingMap = Record<string, ModelPricingRate>;
 
 export interface UsageDayBucket {
   byModel: Partial<Record<TrackedModelId, ModelTokenCounts>>;

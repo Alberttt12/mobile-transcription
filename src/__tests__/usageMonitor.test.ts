@@ -66,10 +66,10 @@ describe('UsageMonitorStore: USD Calculation, Period Bucketing, Budget Alerts & 
       now
     );
 
-    // 3. Gemini 4 Hydrogen: 500,000 in ($0.75) + 100,000 out ($0.75) = $1.50
+    // 3. Gemini Helium: 500,000 in ($0.75) + 100,000 out ($0.75) = $1.50
     store.recordUsage(
       {
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-helium',
         inputTokens: 500_000,
         outputTokens: 100_000,
         requestDelta: 1,
@@ -190,7 +190,7 @@ describe('UsageMonitorStore: USD Calculation, Period Bucketing, Budget Alerts & 
 
     // Custom pricing + budget persist after resetUsageLedger() and reloadFromStorage()
     store.updateMonthlyBudget(25);
-    store.updateModelPricing('gemini-4-hydrogen', { inputPerMillionUsd: 2.25 });
+    store.updateModelPricing('gemini-helium', { inputPerMillionUsd: 2.25 });
     store.resetUsageLedger();
 
     const clearedSnap = store.getSnapshot(now);
@@ -198,13 +198,13 @@ describe('UsageMonitorStore: USD Calculation, Period Bucketing, Budget Alerts & 
     expect(clearedSnap.month.usdCost).toBe(0);
     expect(clearedSnap.all.totalTokens).toBe(0);
     expect(clearedSnap.config.monthlyBudgetUsd).toBe(25);
-    expect(clearedSnap.config.pricing['gemini-4-hydrogen'].inputPerMillionUsd).toBe(2.25);
+    expect(clearedSnap.config.pricing['gemini-helium'].inputPerMillionUsd).toBe(2.25);
 
     store.reloadFromStorage();
     const reloadedSnap = store.getSnapshot(now);
     expect(reloadedSnap.all.totalTokens).toBe(0);
     expect(reloadedSnap.config.monthlyBudgetUsd).toBe(25);
-    expect(reloadedSnap.config.pricing['gemini-4-hydrogen'].inputPerMillionUsd).toBe(2.25);
+    expect(reloadedSnap.config.pricing['gemini-helium'].inputPerMillionUsd).toBe(2.25);
   });
 
   it('formats USD and token counts cleanly for pill and full overview modes', () => {
@@ -335,7 +335,7 @@ describe('REST & Streaming Usage Instrumentation', () => {
     });
 
     const snap = usageMonitor.getSnapshot();
-    // 3 flash-lite calls * (300 in, 50 out) + 2 hydrogen streams * (500 in, 90 out)
+    // 3 flash-lite calls * (300 in, 50 out) + 2 helium streams * (500 in, 90 out)
     expect(snap.today.inputTokens).toBe(3 * 300 + 2 * 500);
     expect(snap.today.outputTokens).toBe(3 * 50 + 2 * 90);
     expect(snap.today.requestCount).toBe(5);

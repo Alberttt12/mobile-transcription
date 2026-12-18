@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
 import { Copy, MessageSquareText, RefreshCw, Send, Sparkles } from 'lucide-react';
+import {
+  SUMMARY_AND_QA_MODEL,
+  getGeminiModelDisplayName,
+} from '../config/geminiConfig';
 import type { ChatMessage } from '../types/recording';
 import { MarkdownBlock } from './MarkdownBlock';
 
@@ -79,7 +83,7 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
           <div>
             <p style={{ color: 'var(--ink-muted)', fontSize: '0.88rem' }}>
               {isSummarizing
-                ? '正在以 Gemini 4 Hydrogen 極速串流產出總結⋯'
+                ? `正在以 ${getGeminiModelDisplayName(SUMMARY_AND_QA_MODEL)} 極速串流產出總結⋯`
                 : canRegenerateSummary
                 ? '尚未產出總結（可於上方或下方點擊重新產生，逐字稿已保留）。'
                 : '錄音結束後將自動在 5 秒內產出結構化總結。'}

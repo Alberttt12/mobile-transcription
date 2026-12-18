@@ -11,6 +11,11 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  FAST_TEXT_MODEL,
+  LIVE_TRANSCRIBE_MODEL,
+  getGeminiModelDisplayName,
+} from '../config/geminiConfig';
+import {
   getInputLanguageLabel,
   type InputLanguageMode,
   type RecorderPhase,
@@ -98,7 +103,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
                 transcriptionMode === 'live' ? 'is-active is-live-mode' : ''
               }`}
               onClick={() => onChangeTranscriptionMode('live')}
-              title="Gemini Transcribe Live 1 邊講邊逐字跳動"
+              title={`${getGeminiModelDisplayName(LIVE_TRANSCRIBE_MODEL)} 邊講邊逐字跳動`}
             >
               <Zap size={12} />
               <span>極速逐字</span>
@@ -114,7 +119,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
                 transcriptionMode === 'eco' ? 'is-active is-eco-mode' : ''
               }`}
               onClick={() => onChangeTranscriptionMode('eco')}
-              title="本地 VAD 停頓斷句 + Flash-Lite 合併轉譯，省下約 80% 額度"
+              title={`本地 VAD 停頓斷句 + ${getGeminiModelDisplayName(FAST_TEXT_MODEL)} 合併轉譯，省下約 80% 額度`}
             >
               <Leaf size={12} />
               <span>超省額度</span>

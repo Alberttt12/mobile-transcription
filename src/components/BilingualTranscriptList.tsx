@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowDown, Copy, RefreshCw } from 'lucide-react';
+import { FAST_TEXT_MODEL, getGeminiModelDisplayName } from '../config/geminiConfig';
 import type {
   RecorderPhase,
   TargetLanguage,
@@ -91,7 +92,7 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
       if (pendingEcoUtterances > 0) {
         return (
           <span style={{ color: 'var(--signal-fast)', fontSize: '0.86rem' }}>
-            ⚡ Flash-Lite 正在單次合併轉錄與翻譯語句（{pendingEcoUtterances} 段處理中）⋯
+            ⚡ {getGeminiModelDisplayName(FAST_TEXT_MODEL)} 正在單次合併轉錄與翻譯語句（{pendingEcoUtterances} 段處理中）⋯
           </span>
         );
       }

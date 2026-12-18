@@ -420,10 +420,10 @@ describe('Pure-Text IndexedDB Storage & Markdown Export', () => {
   });
 });
 
-describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summary & Q&A)', () => {
-  it('keeps per-utterance translation on gemini-3.5-flash-lite (MINIMAL) and upgrades summary + Q&A to gemini-4-hydrogen (LOW)', async () => {
+describe('Split Model Routing (Flash-Lite Translation vs Gemini Helium Summary & Q&A)', () => {
+  it('keeps per-utterance translation on gemini-3.5-flash-lite (MINIMAL) and routes summary + Q&A to gemini-helium (LOW)', async () => {
     expect(FAST_TEXT_MODEL).toBe('gemini-3.5-flash-lite');
-    expect(SUMMARY_AND_QA_MODEL).toBe('gemini-4-hydrogen');
+    expect(SUMMARY_AND_QA_MODEL).toBe('gemini-helium');
 
     const generateCalls: Array<{ model: string; config?: Record<string, unknown> }> = [];
     const streamCalls: Array<{ model: string; config?: Record<string, unknown> }> = [];
@@ -441,7 +441,7 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summa
           streamCalls.push(req);
           async function* generator() {
             yield { text: '### 💡 主要重點\n' };
-            yield { text: '- Gemini 4 Hydrogen 摘要測試完成。' };
+            yield { text: '- Gemini Helium 摘要測試完成。' };
           }
           return generator();
         },
@@ -478,9 +478,9 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summa
       onChunk: (partial) => summaryChunks.push(partial),
       clientFactory: () => mockClient,
     });
-    expect(summary).toContain('Gemini 4 Hydrogen 摘要測試完成');
+    expect(summary).toContain('Gemini Helium 摘要測試完成');
     expect(summaryChunks).toHaveLength(2);
-    expect(streamCalls[0].model).toBe('gemini-4-hydrogen');
+    expect(streamCalls[0].model).toBe('gemini-helium');
     expect(streamCalls[0].config).toEqual({
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
@@ -504,9 +504,9 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini 4 Hydrogen Summa
       onChunk: (partial) => qaChunks.push(partial),
       clientFactory: () => mockClient,
     });
-    expect(answer).toContain('Gemini 4 Hydrogen 摘要測試完成');
+    expect(answer).toContain('Gemini Helium 摘要測試完成');
     expect(qaChunks).toHaveLength(2);
-    expect(streamCalls[1].model).toBe('gemini-4-hydrogen');
+    expect(streamCalls[1].model).toBe('gemini-helium');
     expect(streamCalls[1].config).toEqual({
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
@@ -1380,7 +1380,7 @@ describe('Per-Utterance Translation Resilience, Error Classification & Live Reco
 
     const fallbackTranslated = await translateUtteranceFast({
       apiKey: 'test-key',
-      verbatimText: 'Fallback to hydrogen when flash-lite is overloaded.',
+      verbatimText: 'Fallback to helium when flash-lite is overloaded.',
       inputLanguage: 'en-US',
       targetLanguage: '繁體中文',
       recentContext: [],
@@ -1617,7 +1617,7 @@ describe('Per-Utterance Translation Resilience, Error Classification & Live Reco
     expect(ecoRes.verbatimText).toBe('Hello from eco retry.');
     expect(ecoRes.translatedText).toBe('來自省額度重試的問候。');
 
-    // Case 2: Flash-Lite fails all 3 Eco attempts with 503 -> falls back to gemini-transcribe-1 + hydrogen translate
+    // Case 2: Flash-Lite fails all 3 Eco attempts with 503 -> falls back to gemini-transcribe-1 + helium translate
     const modelsCalled: string[] = [];
     const fallbackEcoClient = {
       models: {

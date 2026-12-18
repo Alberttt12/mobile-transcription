@@ -8,6 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { getGeminiModelDefaultPricing } from '../config/geminiConfig';
 import {
   DEFAULT_MODEL_PRICING,
   TRACKED_MODEL_META,
@@ -37,7 +38,7 @@ interface UsageMonitorModalProps {
   onResetUsage: () => void;
 }
 
-type PricingDrafts = Record<ActiveTrackedModelId, { input: string; output: string }>;
+type PricingDrafts = Record<string, { input: string; output: string }>;
 
 const PERIOD_ITEMS: ReadonlyArray<{
   key: UsagePeriodKey;
@@ -50,24 +51,18 @@ const PERIOD_ITEMS: ReadonlyArray<{
 ];
 
 function buildPricingDrafts(pricing: ModelPricingMap): PricingDrafts {
-  return {
-    'gemini-transcribe-live-1': {
-      input: String(pricing['gemini-transcribe-live-1'].inputPerMillionUsd),
-      output: String(pricing['gemini-transcribe-live-1'].outputPerMillionUsd),
-    },
-    'gemini-transcribe-1': {
-      input: String(pricing['gemini-transcribe-1'].inputPerMillionUsd),
-      output: String(pricing['gemini-transcribe-1'].outputPerMillionUsd),
-    },
-    'gemini-3.5-flash-lite': {
-      input: String(pricing['gemini-3.5-flash-lite'].inputPerMillionUsd),
-      output: String(pricing['gemini-3.5-flash-lite'].outputPerMillionUsd),
-    },
-    'gemini-4-hydrogen': {
-      input: String(pricing['gemini-4-hydrogen'].inputPerMillionUsd),
-      output: String(pricing['gemini-4-hydrogen'].outputPerMillionUsd),
-    },
-  };
+  const drafts: PricingDrafts = {};
+  for (const meta of TRACKED_MODEL_META) {
+    const rate =
+      pricing[meta.id] ??
+      DEFAULT_MODEL_PRICING[meta.id] ??
+      getGeminiModelDefaultPricing(meta.id);
+    drafts[meta.id] = {
+      input: String(rate.inputPerMillionUsd),
+      output: String(rate.outputPerMillionUsd),
+    };
+  }
+  return drafts;
 }
 
 export const UsageMonitorModal: React.FC<UsageMonitorModalProps> = (props) => {
@@ -160,9 +155,12 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
   };
 
   const handlePricingBlur = (model: ActiveTrackedModelId, field: 'input' | 'output') => {
-    const raw = pricingDrafts[model][field].trim();
+    const raw = (pricingDrafts[model]?.[field] ?? '').trim();
     const parsed = Number(raw);
-    const currentRate = snapshot.config.pricing[model];
+    const currentRate =
+      snapshot.config.pricing[model] ??
+      DEFAULT_MODEL_PRICING[model] ??
+      getGeminiModelDefaultPricing(model);
     const fallbackVal =
       field === 'input'
         ? currentRate.inputPerMillionUsd
@@ -172,7 +170,10 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
       setPricingDrafts((prev) => ({
         ...prev,
         [model]: {
-          ...prev[model],
+          ...(prev[model] ?? {
+            input: String(currentRate.inputPerMillionUsd),
+            output: String(currentRate.outputPerMillionUsd),
+          }),
           [field]: String(fallbackVal),
         },
       }));
@@ -420,7 +421,14 @@ const UsageMonitorModalContent: React.FC<UsageMonitorModalProps> = ({
           {isPricingOpen && (
             <div className="pricing-body">
               {TRACKED_MODEL_META.map((meta) => {
-                const draft = pricingDrafts[meta.id];
+                const fallbackRate =
+                  snapshot.config.pricing[meta.id] ??
+                  DEFAULT_MODEL_PRICING[meta.id] ??
+                  getGeminiModelDefaultPricing(meta.id);
+                const draft = pricingDrafts[meta.id] ?? {
+                  input: String(fallbackRate.inputPerMillionUsd),
+                  output: String(fallbackRate.outputPerMillionUsd),
+                };
                 return (
                   <div key={meta.id} className="pricing-row">
                     <div className="pricing-model-head">

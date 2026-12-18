@@ -1,13 +1,16 @@
 import {
   AudioTranscriptionConfigMode,
   EndSensitivity,
-  GoogleGenAI,
+  type GoogleGenAI,
   type LiveServerMessage,
   Modality,
   type Session,
 } from '@google/genai';
+import { LIVE_TRANSCRIBE_MODEL, createGeminiClient } from '../config/geminiConfig';
 import type { ApiTokenUsageDelta } from '../types/usage';
 import { extractGenerateContentUsage } from './usageMonitor';
+
+export { LIVE_TRANSCRIBE_MODEL };
 
 export interface LiveTranscriberCallbacks {
   onSetupReady: () => void;
@@ -62,7 +65,6 @@ interface RawServerContentWire {
   generation_complete?: boolean;
 }
 
-export const LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1' as const;
 export const MAX_CUSTOM_VOCABULARY_TERMS = 1000;
 // Gemini Transcribe Live 1 sessions last up to 10 minutes; proactively hot-swap at 9m15s with zero audio drop
 const DEFAULT_ROTATE_INTERVAL_MS = 9.25 * 60 * 1000;
@@ -270,13 +272,7 @@ export class GeminiLiveTranscriber {
   private retiringSession: Session | null = null;
 
   constructor(options: LiveTranscriberOptions) {
-    const factory =
-      options.clientFactory ??
-      ((key: string) =>
-        new GoogleGenAI({
-          apiKey: key,
-          httpOptions: { apiVersion: 'v1beta' },
-        }));
+    const factory = options.clientFactory ?? createGeminiClient;
     this.ai = factory(options.apiKey);
     this.languageCodes = (options.languageCodes ?? [])
       .map((code) => code.trim())

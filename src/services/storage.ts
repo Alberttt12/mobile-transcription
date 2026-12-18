@@ -1,4 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import { DEFAULT_ENV_GEMINI_API_KEY } from '../config/geminiConfig';
 import type {
   AppSettings,
   RecordingSessionRecord,
@@ -72,7 +73,7 @@ export async function clearAllSessionRecords(): Promise<void> {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  apiKey: '',
+  apiKey: DEFAULT_ENV_GEMINI_API_KEY,
   inputLanguage: 'en-US',
   targetLanguage: '繁體中文',
   customVocabulary: '',
@@ -97,7 +98,10 @@ export function loadAppSettings(): AppSettings {
     const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
 
     return {
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+      apiKey:
+        typeof parsed.apiKey === 'string' && parsed.apiKey.trim()
+          ? parsed.apiKey
+          : DEFAULT_ENV_GEMINI_API_KEY,
       inputLanguage: validInputLang,
       targetLanguage: parsed.targetLanguage ?? '繁體中文',
       customVocabulary:

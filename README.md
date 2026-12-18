@@ -1,6 +1,6 @@
 # FlashNote AI — 極速手機錄音逐字稿・繁中翻譯・AI 總結 PWA
 
-專為手機單手錄音打造的純前端靜態 PWA 網頁應用，透過 **Gemini Transcribe Live 1**（16kHz PCM WebSocket 直連串流）、**Gemini 3.5 Flash-Lite**（`thinkingLevel: MINIMAL` 背景平行逐句翻譯）與 **Gemini 4 Hydrogen**（`thinkingLevel: LOW` 串流重點摘要與 AI 追問），無論 **10 秒隨手筆記**或 **30 分鐘以上長會議**，皆可在**按下停止後 5 秒內**完成：
+專為手機單手錄音打造的純前端靜態 PWA 網頁應用，透過 **Gemini Transcribe Live 1**（16kHz PCM WebSocket 直連串流）、**Gemini 3.5 Flash-Lite**（`thinkingLevel: MINIMAL` 背景平行逐句翻譯）與 **Gemini Helium**（`thinkingLevel: LOW` 串流重點摘要與 AI 追問），無論 **10 秒隨手筆記**或 **30 分鐘以上長會議**，皆可在**按下停止後 5 秒內**完成：
 
 1. **忠實原音逐字稿（Verbatim）**：附 `[MM:SS]` 時間戳記、開頭 0ms 預緩衝零掉字、每 9 分 15 秒自動無縫熱切換突破 Live API 單次 10 分鐘上限。
 2. **完整繁體中文逐句對照翻譯**：邊錄邊在背景逐句翻譯並自動去贅詞順句，按下停止無需重頭翻全文。
@@ -15,9 +15,22 @@
 ```bash
 npm install
 npm run test     # 執行單元與管線測試
+npm run lint     # 執行 Oxlint 靜態檢查
 npm run build    # 產出生產環境靜態 PWA 至 dist/
 npm run dev      # 啟動本機開發伺服器
 ```
+
+## Gemini 模型設定與環境變數
+
+本專案所有模型 ID、API 版本（`v1beta`）與客戶端初始化皆集中管理於 [geminiConfig.ts](src/config/geminiConfig.ts)，預設採用 Google Gemini API 穩定（GA）高效能模型：
+
+- `VITE_GEMINI_LIVE_TRANSCRIBE_MODEL`（預設：`gemini-transcribe-live-1`）：即時 WebSocket 串流語音逐字稿（Live 模式）。
+- `VITE_GEMINI_BATCH_TRANSCRIBE_MODEL`（預設：`gemini-transcribe-1`）：單段 WAV 補轉與離線／匯入音訊完整逐字轉錄。
+- `VITE_GEMINI_FAST_MODEL`（預設：`gemini-3.5-flash-lite`）：低延遲平行翻譯與 Eco 超省額度轉譯。
+- `VITE_GEMINI_SUMMARY_MODEL`（預設：`gemini-helium`）：結構化重點摘要與多輪 AI 追問。
+- `VITE_GEMINI_API_VERSION`（預設：`v1beta`）：Gemini Live 與 Transcribe 模型所需 API 版本。
+
+如需於本機開發覆寫模型設定，可複製 `.env.example` 為 `.env.local`。基於純前端安全考量，正式環境請讓使用者於應用程式內「設定」填入個人 Gemini API Key，切勿將真實 API Key 寫入公開建置環境變數。
 
 ---
 

@@ -596,7 +596,7 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
       requestDelta: 1,
     });
     usageMonitor.recordUsage({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-helium',
       inputTokens: 500,
       outputTokens: 300,
       requestDelta: 1,
@@ -610,22 +610,23 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
 
     const snap = usageMonitor.getSnapshot();
     expect(snap.today.byModel['gemini-transcribe-live-1']?.totalTokens).toBe(1200);
-    expect(snap.month.byModel['gemini-4-hydrogen']?.totalTokens).toBe(800);
+    expect(snap.month.byModel['gemini-helium']?.totalTokens).toBe(800);
     expect(snap.all.byModel['gemini-3.5-transcribe-live']?.totalTokens).toBe(500);
 
-    const beforeCost = snap.today.byModel['gemini-4-hydrogen']?.usdCost ?? 0;
-    usageMonitor.updateModelPricing('gemini-4-hydrogen', {
+    const beforeCost = snap.today.byModel['gemini-helium']?.usdCost ?? 0;
+    usageMonitor.updateModelPricing('gemini-helium', {
       inputPerMillionUsd: 10,
       outputPerMillionUsd: 20,
     });
     const afterSnap = usageMonitor.getSnapshot();
-    const expectedHydrogenUsd = (500 * 10 + 300 * 20) / 1_000_000;
-    expect(afterSnap.today.byModel['gemini-4-hydrogen']?.usdCost).toBeCloseTo(
-      expectedHydrogenUsd,
+    const expectedHeliumUsd = (500 * 10 + 300 * 20) / 1_000_000;
+    expect(afterSnap.today.byModel['gemini-helium']?.usdCost).toBeCloseTo(
+      expectedHeliumUsd,
       10
     );
-    expect(afterSnap.today.byModel['gemini-4-hydrogen']?.usdCost).not.toBe(beforeCost);
+    expect(afterSnap.today.byModel['gemini-helium']?.usdCost).not.toBe(beforeCost);
 
+    expect(getTrackedModelLabel('gemini-helium')).toBe('Gemini Helium');
     expect(getTrackedModelLabel('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen');
     expect(getTrackedModelLabel('gemini-3.5-transcribe-live')).toBe(
       'Gemini 3.5 Transcribe Live (舊版)'

@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock, Coins, Leaf, Mic, Play, Settings, ShieldCheck, Zap } from 'lucide-react';
+import {
+  FAST_TEXT_MODEL,
+  LIVE_TRANSCRIBE_MODEL,
+  SUMMARY_AND_QA_MODEL,
+  getGeminiModelDisplayName,
+} from './config/geminiConfig';
 import { BilingualTranscriptList } from './components/BilingualTranscriptList';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { RecorderDock } from './components/RecorderDock';
@@ -2019,7 +2025,7 @@ export const App: React.FC = () => {
           {isVadSpeaking
             ? '省額度・收音中'
             : pendingEcoUtterances > 0
-            ? 'Flash-Lite 轉譯中'
+            ? `${getGeminiModelDisplayName(FAST_TEXT_MODEL)} 轉譯中`
             : vadSavedPercent > 0
             ? `省額度・省流 ${vadSavedPercent}%`
             : '省額度・靜音待命'}
@@ -2228,13 +2234,13 @@ export const App: React.FC = () => {
             <h2 className="empty-headline">邊錄邊轉・停止 5 秒內極速總結</h2>
             <p className="empty-desc">
               {settings.transcriptionMode === 'eco'
-                ? '目前為「超省額度模式」：本地 VAD 偵測停頓斷句並跳過靜音，由 Flash-Lite 一次完成逐字稿與繁中翻譯（省 ~80% 額度），停止後由 Gemini 4 Hydrogen 串流重點摘要。'
-                : '直連 Gemini Transcribe Live 1 與本地 VAD 靜音省流引擎，邊講邊產出原音逐字稿與繁體中文翻譯；按下停止即由 Gemini 4 Hydrogen 串流重點摘要與追問。'}
+                ? `目前為「超省額度模式」：本地 VAD 偵測停頓斷句並跳過靜音，由 ${getGeminiModelDisplayName(FAST_TEXT_MODEL)} 一次完成逐字稿與繁中翻譯（省 ~80% 額度），停止後由 ${getGeminiModelDisplayName(SUMMARY_AND_QA_MODEL)} 串流重點摘要。`
+                : `直連 ${getGeminiModelDisplayName(LIVE_TRANSCRIBE_MODEL)} 與本地 VAD 靜音省流引擎，邊講邊產出原音逐字稿與繁體中文翻譯；按下停止即由 ${getGeminiModelDisplayName(SUMMARY_AND_QA_MODEL)} 串流重點摘要與追問。`}
             </p>
             <div className="spec-row">
               <span className="spec-tag">
                 {settings.transcriptionMode === 'eco'
-                  ? '🌱 Flash-Lite 合併轉譯 (省 ~80%)'
+                  ? `🌱 ${getGeminiModelDisplayName(FAST_TEXT_MODEL)} 合併轉譯 (省 ~80%)`
                   : '⚡ Live 逐字串流'}
               </span>
               <span className="spec-tag">🛡️ 本地 VAD 靜音省流</span>

@@ -1,4 +1,16 @@
-import { AudioTranscriptionConfigMode, GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  AudioTranscriptionConfigMode,
+  type GoogleGenAI,
+  ThinkingLevel,
+} from '@google/genai';
+import {
+  BATCH_TRANSCRIBE_MODEL,
+  FAST_TEXT_MODEL,
+  SUMMARY_AND_QA_MODEL,
+  createGeminiClient,
+  resolveFastThinkingLevel,
+  supportsMinimalThinking,
+} from '../config/geminiConfig';
 import type {
   ChatMessage,
   InputLanguageMode,
@@ -9,18 +21,9 @@ import { resolveBcp47LanguageCodes } from '../types/recording';
 import type { ApiTokenUsageDelta, TrackedModelId } from '../types/usage';
 import { extractGenerateContentUsage, usageMonitor } from './usageMonitor';
 
-export const FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
-export const BATCH_TRANSCRIBE_MODEL = 'gemini-transcribe-1' as const;
-export const SUMMARY_AND_QA_MODEL = 'gemini-4-hydrogen';
+export { BATCH_TRANSCRIBE_MODEL, FAST_TEXT_MODEL, SUMMARY_AND_QA_MODEL };
 
 export type GenAIClientFactory = (apiKey: string) => GoogleGenAI;
-
-function createClient(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { apiVersion: 'v1beta' },
-  });
-}
 
 function getRawUsageMetadata(responseOrChunk: unknown): unknown {
   if (!responseOrChunk || typeof responseOrChunk !== 'object') return undefined;
@@ -257,30 +260,39 @@ function describeSourceLanguageHint(mode?: InputLanguageMode): string {
 }
 
 /**
- * Verifies that a user-entered Gemini API key is valid in <1 second.
+ * Verifies that a user-entered Gemini API key is valid with a bounded timeout.
  */
 export async function verifyGeminiApiKey(
   apiKey: string,
   options?: {
     clientFactory?: GenAIClientFactory;
     onUsage?: (delta: ApiTokenUsageDelta) => void;
+    timeoutMs?: number;
   }
 ): Promise<void> {
   const trimmed = apiKey.trim();
   if (!trimmed) {
     throw new Error('請先輸入 Gemini API Key。');
   }
-  const ai = (options?.clientFactory ?? createClient)(trimmed);
-  const response = await ai.models.generateContent({
-    model: FAST_TEXT_MODEL,
-    contents: 'Reply OK',
-    config: {
-      maxOutputTokens: 6,
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
+  const ai = (options?.clientFactory ?? createGeminiClient)(trimmed);
+  const timeoutMs = options?.timeoutMs ?? 10_000;
+  const thinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
+  const maxOutputTokens = supportsMinimalThinking(FAST_TEXT_MODEL) ? 16 : 64;
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: FAST_TEXT_MODEL,
+      contents: 'Reply OK',
+      config: {
+        maxOutputTokens,
+        thinkingConfig: {
+          thinkingLevel,
+        },
       },
-    },
-  });
+    }),
+    timeoutMs,
+    FAST_TEXT_MODEL
+  );
   reportUsageMetadata(
     FAST_TEXT_MODEL,
     getRawUsageMetadata(response),
@@ -336,7 +348,7 @@ export async function transcribeWavFallbackFast(params: {
     inputLanguage,
     customVocabulary,
     retryBaseDelayMs,
-    clientFactory = createClient,
+    clientFactory = createGeminiClient,
     onUsage,
     retryDelayMs,
     timeoutMs = 20_000,
@@ -739,7 +751,7 @@ export function trimBoundaryOverlap(prevText: string, nextText: string): string 
 
 /**
  * Quota-Saver ("超省額度") single-call audio pipeline:
- * Sends a VAD-trimmed spoken utterance WAV to `gemini-3.5-flash-lite` ($0.30/1M audio input)
+ * Sends a VAD-trimmed spoken utterance WAV to `FAST_TEXT_MODEL` (default: `gemini-3.5-flash-lite`, $0.30/1M audio input)
  * and extracts BOTH verbatim transcript and polished target-language translation in one pass,
  * with schema enforcement and automatic self-healing if a long sentence echoes source language.
  */
@@ -774,7 +786,8 @@ export async function transcribeAndTranslateWavEco(params: {
   const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
 
   const wavTimeoutMs = timeoutMs ?? 20_000;
-  const ai = clientFactory ? clientFactory(apiKey) : createClient(apiKey);
+  const ai = clientFactory ? clientFactory(apiKey) : createGeminiClient(apiKey);
+  const fastThinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
   const langHintStr = describeSourceLanguageHint(inputLanguage);
   const langHint = langHintStr ? `\n主要語音語言提示：${langHintStr}。` : '';
   const vocabHint = customVocabulary?.trim()
@@ -841,9 +854,9 @@ export async function transcribeAndTranslateWavEco(params: {
         },
       },
       attempts: [
-        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
       ],
       timeoutMs: wavTimeoutMs,
       retryBaseDelayMs: effectiveRetryDelayMs,
@@ -974,7 +987,7 @@ export async function translateUtteranceFast(params: {
     customVocabulary,
     recentContext,
     retryBaseDelayMs,
-    clientFactory = createClient,
+    clientFactory = createGeminiClient,
     onUsage,
     retryDelayMs,
     timeoutMs = 12_000,
@@ -990,6 +1003,7 @@ export async function translateUtteranceFast(params: {
   }
 
   const ai = clientFactory(apiKey);
+  const fastThinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
 
   const sourceHint = describeSourceLanguageHint(inputLanguage);
   const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
@@ -1014,9 +1028,9 @@ export async function translateUtteranceFast(params: {
     ai,
     contents: `${langInstruction}\n\n${vocabHint}${contextBlock}當前語音原句：\n${trimmedSource}`,
     attempts: [
-      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
-      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+      { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+      { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
       { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
     ],
     timeoutMs,
@@ -1043,7 +1057,7 @@ export async function translateUtteranceFast(params: {
     attempts: [
       { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
       { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.LOW },
-      { model: FAST_TEXT_MODEL, thinkingLevel: ThinkingLevel.MINIMAL },
+      { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
     ],
     timeoutMs,
     retryBaseDelayMs: effectiveRetryDelayMs,
@@ -1154,6 +1168,7 @@ async function consumeStreamWithRetry(params: {
   onChunk: (accumulatedText: string) => void;
   signal?: AbortSignal;
   retryBaseDelayMs?: number;
+  timeoutMs?: number;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<string> {
   const {
@@ -1162,6 +1177,7 @@ async function consumeStreamWithRetry(params: {
     onChunk,
     signal,
     retryBaseDelayMs = 800,
+    timeoutMs = 25_000,
     onUsage,
   } = params;
   const attempts: TrackedModelId[] = [
@@ -1183,12 +1199,21 @@ async function consumeStreamWithRetry(params: {
     let latestUsage: unknown;
     let shouldReportUsage = false;
 
+    const streamConfig = {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      ...(signal ? { abortSignal: signal } : {}),
+    };
+
     try {
-      const stream = await ai.models.generateContentStream({
-        model: attemptModel,
-        contents,
-        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-      });
+      const stream = await withTimeout(
+        ai.models.generateContentStream({
+          model: attemptModel,
+          contents,
+          config: streamConfig,
+        }),
+        timeoutMs,
+        attemptModel
+      );
       if (signal?.aborted) {
         throw createAbortError();
       }
@@ -1276,7 +1301,7 @@ export function buildSummaryPrompt(targetLanguage: TargetLanguage = '繁體中�
 }
 
 /**
- * Streams structured summary immediately upon pressing Stop using gemini-4-hydrogen (LOW thinking).
+ * Streams structured summary immediately upon pressing Stop using SUMMARY_AND_QA_MODEL (default: gemini-helium, LOW thinking).
  */
 export async function streamStructuredSummary(params: {
   apiKey: string;
@@ -1295,7 +1320,7 @@ export async function streamStructuredSummary(params: {
     onChunk,
     signal,
     retryBaseDelayMs,
-    clientFactory = createClient,
+    clientFactory = createGeminiClient,
     onUsage,
   } = params;
   if (signal?.aborted) {
@@ -1338,7 +1363,7 @@ ${transcriptBody}`,
 
 /**
  * Streams multi-turn AI follow-up answers grounded on the recording transcript
- * using gemini-4-hydrogen (LOW thinking).
+ * using SUMMARY_AND_QA_MODEL (default: gemini-helium, LOW thinking).
  */
 export async function streamFollowUpAnswer(params: {
   apiKey: string;
@@ -1363,7 +1388,7 @@ export async function streamFollowUpAnswer(params: {
     onChunk,
     signal,
     retryBaseDelayMs,
-    clientFactory = createClient,
+    clientFactory = createGeminiClient,
     onUsage,
   } = params;
   if (signal?.aborted) {

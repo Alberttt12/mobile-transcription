@@ -9,6 +9,11 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import {
+  FAST_TEXT_MODEL,
+  LIVE_TRANSCRIBE_MODEL,
+  getGeminiModelDisplayName,
+} from '../config/geminiConfig';
 import type {
   AppSettings,
   InputLanguageMode,
@@ -56,7 +61,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await verifyGeminiApiKey(draft.apiKey);
       const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
       setTestState('ok');
-      setTestMessage(`連線成功（Gemini 3.5 Flash-Lite 回應 ${elapsed}s）`);
+      setTestMessage(
+        `連線成功（${getGeminiModelDisplayName(FAST_TEXT_MODEL)} 回應 ${elapsed}s）`
+      );
     } catch (err) {
       setTestState('fail');
       setTestMessage(
@@ -191,7 +198,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>極速逐字模式</span>
               </div>
               <p className="settings-mode-desc">
-                採用 Transcribe Live 1 邊講邊逐字跳動，適合重要會議與遠距收音（$10 約可錄 20～28 小時）。
+                採用 {getGeminiModelDisplayName(LIVE_TRANSCRIBE_MODEL)} 邊講邊逐字跳動，適合重要會議與遠距收音（$10 約可錄 20～28 小時）。
               </p>
             </button>
 
@@ -208,7 +215,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>超省額度模式（省 ~80%）</span>
               </div>
               <p className="settings-mode-desc">
-                本地 VAD 停頓斷句 ＋ Flash-Lite 一次合併轉譯，講完整句跳出（$10 約可錄 75～100 小時）。
+                本地 VAD 停頓斷句 ＋ {getGeminiModelDisplayName(FAST_TEXT_MODEL)} 一次合併轉譯，講完整句跳出（$10 約可錄 75～100 小時）。
               </p>
             </button>
           </div>

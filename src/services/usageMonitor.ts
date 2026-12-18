@@ -1,3 +1,12 @@
+import {
+  BATCH_TRANSCRIBE_MODEL,
+  FAST_TEXT_MODEL,
+  LEGACY_TRANSCRIBE_LIVE_MODEL,
+  LIVE_TRANSCRIBE_MODEL,
+  SUMMARY_AND_QA_MODEL,
+  getGeminiModelDefaultPricing,
+  getGeminiModelDisplayName,
+} from '../config/geminiConfig';
 import type {
   ApiTokenUsageDelta,
   BudgetStatus,
@@ -19,103 +28,118 @@ export const USAGE_CONFIG_STORAGE_KEY = 'flashnote_token_usage_config_v1';
 
 export const DEFAULT_MONTHLY_BUDGET_USD = 10;
 
-export const DEFAULT_MODEL_PRICING: ModelPricingMap = {
-  'gemini-transcribe-live-1': {
-    inputPerMillionUsd: 2.5,
-    outputPerMillionUsd: 15.0,
+interface RoleMetaDefinition {
+  id: ActiveTrackedModelId;
+  roleHint: string;
+}
+
+const ACTIVE_ROLE_DEFINITIONS: ReadonlyArray<RoleMetaDefinition> = [
+  {
+    id: LIVE_TRANSCRIBE_MODEL,
+    roleHint: '極速即時語音串流（音訊輸入 / 文字輸出）',
   },
-  'gemini-transcribe-1': {
-    inputPerMillionUsd: 1.25,
-    outputPerMillionUsd: 7.5,
+  {
+    id: BATCH_TRANSCRIBE_MODEL,
+    roleHint: '短錄音／斷線救援轉錄（音訊輸入 / 文字輸出）',
   },
-  'gemini-3.5-transcribe-live': {
-    inputPerMillionUsd: 3.5,
-    outputPerMillionUsd: 21.0,
+  {
+    id: FAST_TEXT_MODEL,
+    roleHint: '超省轉譯・逐句翻譯・連線測試',
   },
-  'gemini-3.5-flash-lite': {
-    inputPerMillionUsd: 0.3,
-    outputPerMillionUsd: 2.5,
+  {
+    id: SUMMARY_AND_QA_MODEL,
+    roleHint: '重點總結・AI 追問',
   },
-  'gemini-4-hydrogen': {
-    inputPerMillionUsd: 1.5,
-    outputPerMillionUsd: 7.5,
-  },
-};
+];
+
+function buildTrackedModelMeta(): ReadonlyArray<{
+  id: ActiveTrackedModelId;
+  label: string;
+  roleHint: string;
+}> {
+  const byId = new Map<
+    string,
+    { id: ActiveTrackedModelId; label: string; roleHints: string[] }
+  >();
+  for (const role of ACTIVE_ROLE_DEFINITIONS) {
+    const existing = byId.get(role.id);
+    if (existing) {
+      if (!existing.roleHints.includes(role.roleHint)) {
+        existing.roleHints.push(role.roleHint);
+      }
+    } else {
+      byId.set(role.id, {
+        id: role.id,
+        label: getGeminiModelDisplayName(role.id),
+        roleHints: [role.roleHint],
+      });
+    }
+  }
+  return Array.from(byId.values()).map((entry) => ({
+    id: entry.id,
+    label: entry.label,
+    roleHint: entry.roleHints.join('・'),
+  }));
+}
 
 export const TRACKED_MODEL_META: ReadonlyArray<{
   id: ActiveTrackedModelId;
   label: string;
   roleHint: string;
-}> = [
-  {
-    id: 'gemini-transcribe-live-1',
-    label: 'Gemini Transcribe Live 1',
-    roleHint: '極速即時語音串流（音訊輸入 / 文字輸出）',
-  },
-  {
-    id: 'gemini-transcribe-1',
-    label: 'Gemini Transcribe 1',
-    roleHint: '短錄音／斷線救援轉錄（音訊輸入 / 文字輸出）',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite',
-    roleHint: '超省轉譯・逐句翻譯・連線測試',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    roleHint: '重點總結・AI 追問',
-  },
-];
+}> = buildTrackedModelMeta();
+
+function buildDefaultModelPricing(): ModelPricingMap {
+  const pricing: ModelPricingMap = {};
+  for (const meta of TRACKED_MODEL_META) {
+    pricing[meta.id] = getGeminiModelDefaultPricing(meta.id);
+  }
+  pricing[LEGACY_TRANSCRIBE_LIVE_MODEL] = getGeminiModelDefaultPricing(
+    LEGACY_TRANSCRIBE_LIVE_MODEL
+  );
+  return pricing;
+}
+
+export const DEFAULT_MODEL_PRICING: ModelPricingMap = buildDefaultModelPricing();
 
 export function getTrackedModelLabel(model: TrackedModelId): string {
   return (
     TRACKED_MODEL_META.find((m) => m.id === model)?.label ??
-    'Gemini 3.5 Transcribe Live (舊版)'
+    getGeminiModelDisplayName(model)
   );
 }
-
-const TRACKED_MODEL_IDS: ReadonlyArray<TrackedModelId> = [
-  'gemini-transcribe-live-1',
-  'gemini-transcribe-1',
-  'gemini-3.5-transcribe-live',
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-];
 
 const MAX_DAILY_BUCKETS = 400;
 
 function isTrackedModelId(value: string): value is TrackedModelId {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
   return (
-    value === 'gemini-transcribe-live-1' ||
-    value === 'gemini-transcribe-1' ||
-    value === 'gemini-3.5-transcribe-live' ||
-    value === 'gemini-3.5-flash-lite' ||
-    value === 'gemini-4-hydrogen'
+    Object.prototype.hasOwnProperty.call(DEFAULT_MODEL_PRICING, trimmed) ||
+    trimmed.startsWith('gemini-')
   );
 }
 
+function clonePricingMap(source: ModelPricingMap): ModelPricingMap {
+  const cloned: ModelPricingMap = {};
+  for (const [modelId, rate] of Object.entries(source)) {
+    if (rate && typeof rate === 'object') {
+      cloned[modelId] = {
+        inputPerMillionUsd: rate.inputPerMillionUsd,
+        outputPerMillionUsd: rate.outputPerMillionUsd,
+      };
+    }
+  }
+  return cloned;
+}
+
 function cloneDefaultPricing(): ModelPricingMap {
-  return {
-    'gemini-transcribe-live-1': { ...DEFAULT_MODEL_PRICING['gemini-transcribe-live-1'] },
-    'gemini-transcribe-1': { ...DEFAULT_MODEL_PRICING['gemini-transcribe-1'] },
-    'gemini-3.5-transcribe-live': { ...DEFAULT_MODEL_PRICING['gemini-3.5-transcribe-live'] },
-    'gemini-3.5-flash-lite': { ...DEFAULT_MODEL_PRICING['gemini-3.5-flash-lite'] },
-    'gemini-4-hydrogen': { ...DEFAULT_MODEL_PRICING['gemini-4-hydrogen'] },
-  };
+  return clonePricingMap(DEFAULT_MODEL_PRICING);
 }
 
 function cloneConfig(config: UsageMonitorConfig): UsageMonitorConfig {
   return {
     monthlyBudgetUsd: config.monthlyBudgetUsd,
-    pricing: {
-      'gemini-transcribe-live-1': { ...config.pricing['gemini-transcribe-live-1'] },
-      'gemini-transcribe-1': { ...config.pricing['gemini-transcribe-1'] },
-      'gemini-3.5-transcribe-live': { ...config.pricing['gemini-3.5-transcribe-live'] },
-      'gemini-3.5-flash-lite': { ...config.pricing['gemini-3.5-flash-lite'] },
-      'gemini-4-hydrogen': { ...config.pricing['gemini-4-hydrogen'] },
-    },
+    pricing: clonePricingMap(config.pricing),
   };
 }
 
@@ -156,8 +180,8 @@ function sanitizeModelTokenCountsMap(
   const result: Partial<Record<TrackedModelId, ModelTokenCounts>> = {};
   if (!raw || typeof raw !== 'object') return result;
   const obj = raw as Record<string, unknown>;
-  for (const modelId of TRACKED_MODEL_IDS) {
-    const entry = obj[modelId];
+  for (const [modelId, entry] of Object.entries(obj)) {
+    if (!isTrackedModelId(modelId)) continue;
     if (entry && typeof entry === 'object') {
       const counts = entry as Record<string, unknown>;
       const inputTokens = sanitizeNonNegInt(counts['inputTokens']);
@@ -241,18 +265,20 @@ function loadConfigFromStorage(): UsageMonitorConfig {
     const pricing = cloneDefaultPricing();
     if (parsed.pricing && typeof parsed.pricing === 'object') {
       const rawPricing = parsed.pricing as Record<string, unknown>;
-      for (const modelId of TRACKED_MODEL_IDS) {
-        const rawRate = rawPricing[modelId];
+      for (const [modelId, rawRate] of Object.entries(rawPricing)) {
+        if (!isTrackedModelId(modelId)) continue;
         if (rawRate && typeof rawRate === 'object') {
           const rateObj = rawRate as Record<string, unknown>;
+          const fallbackRate =
+            DEFAULT_MODEL_PRICING[modelId] ?? getGeminiModelDefaultPricing(modelId);
           pricing[modelId] = {
             inputPerMillionUsd: sanitizeNonNegNumber(
               rateObj['inputPerMillionUsd'],
-              DEFAULT_MODEL_PRICING[modelId].inputPerMillionUsd
+              fallbackRate.inputPerMillionUsd
             ),
             outputPerMillionUsd: sanitizeNonNegNumber(
               rateObj['outputPerMillionUsd'],
-              DEFAULT_MODEL_PRICING[modelId].outputPerMillionUsd
+              fallbackRate.outputPerMillionUsd
             ),
           };
         }
@@ -340,7 +366,10 @@ function addModelCountsToAccumulator(
   acc.requestCount += Math.max(0, requestCount);
   for (const [modelKey, counts] of Object.entries(byModel)) {
     if (!counts || !isTrackedModelId(modelKey)) continue;
-    const rate = pricing[modelKey] ?? DEFAULT_MODEL_PRICING[modelKey];
+    const rate =
+      pricing[modelKey] ??
+      DEFAULT_MODEL_PRICING[modelKey] ??
+      getGeminiModelDefaultPricing(modelKey);
     const inTok = Math.max(0, counts.inputTokens);
     const outTok = Math.max(0, counts.outputTokens);
     const costUsd = calculateModelCostUsd(
@@ -666,7 +695,10 @@ export class UsageMonitorStore {
   }
 
   updateModelPricing(model: TrackedModelId, partial: Partial<ModelPricingRate>): void {
-    const current = this.config.pricing[model] ?? DEFAULT_MODEL_PRICING[model];
+    const current =
+      this.config.pricing[model] ??
+      DEFAULT_MODEL_PRICING[model] ??
+      getGeminiModelDefaultPricing(model);
     const nextInput =
       partial.inputPerMillionUsd !== undefined &&
       Number.isFinite(partial.inputPerMillionUsd) &&
