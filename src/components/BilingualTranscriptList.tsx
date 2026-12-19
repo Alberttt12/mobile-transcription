@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Copy, RefreshCw } from 'lucide-react';
 import { FAST_TEXT_MODEL, getGeminiModelDisplayName } from '../config/geminiConfig';
 import type {
@@ -27,7 +27,116 @@ interface BilingualTranscriptListProps {
 
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 96;
 
-export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = ({
+interface TranscriptSegmentCardProps {
+  seg: TranscriptSegment;
+  viewMode: TranscriptViewMode;
+  targetLanguage: TargetLanguage;
+  isCompleted: boolean;
+  onRetryTranslation: (segmentId: string) => void;
+}
+
+const TranscriptSegmentCard = React.memo<TranscriptSegmentCardProps>(
+  ({ seg, viewMode, targetLanguage, isCompleted, onRetryTranslation }) => (
+    <article className="segment-card">
+      <div className="segment-meta">
+        <span>[{seg.formattedTime}]</span>
+        {seg.detectedLanguage && <span>{seg.detectedLanguage}</span>}
+      </div>
+
+      {seg.audioRetryPending ? (
+        <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
+          此段語音轉錄失敗
+          <button
+            type="button"
+            onClick={() => onRetryTranslation(seg.id)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '3px',
+              color: 'var(--signal-fast)',
+              fontSize: '0.78rem',
+            }}
+          >
+            <RefreshCw size={12} />
+            重新轉錄
+          </button>
+        </span>
+      ) : (
+        <>
+          {viewMode !== 'translation' && (
+            <p className="segment-verbatim">{seg.verbatimText}</p>
+          )}
+
+          {viewMode !== 'verbatim' && (
+            <div
+              className={`segment-translation ${
+                viewMode === 'translation' ? 'is-only' : ''
+              }`}
+            >
+              {seg.translationStatus === 'done' && seg.translatedText ? (
+                seg.translatedText
+              ) : seg.translationStatus === 'retrying' ? (
+                <span
+                  className="translation-pending"
+                  style={{ color: 'var(--signal-amber)', flexWrap: 'wrap' }}
+                >
+                  <RefreshCw size={12} />
+                  <span>
+                    {seg.retryInfo || 'API 速率保護，自動排程重試中⋯'}
+                  </span>
+                </span>
+              ) : seg.translationStatus === 'error' ||
+                (seg.translationStatus === 'done' && !seg.translatedText) ? (
+                <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
+                  <span title={seg.translationError}>
+                    翻譯失敗
+                    {seg.translationError ? `（${seg.translationError}）` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRetryTranslation(seg.id)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '3px',
+                      color: 'var(--signal-fast)',
+                      fontSize: '0.78rem',
+                    }}
+                  >
+                    <RefreshCw size={12} />
+                    重試
+                  </button>
+                </span>
+              ) : (
+                <span className="translation-pending">
+                  同步翻譯為{targetLanguage}中⋯
+                  {isCompleted && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryTranslation(seg.id)}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                        color: 'var(--signal-fast)',
+                        fontSize: '0.78rem',
+                      }}
+                    >
+                      <RefreshCw size={12} />
+                      重試
+                    </button>
+                  )}
+                </span>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </article>
+  )
+);
+
+export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = React.memo(({
   segments,
   interimText,
   phase,
@@ -47,7 +156,10 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
   const isNearBottomRef = useRef(true);
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const isLive = phase === 'CONNECTING' || phase === 'RECORDING';
-  const failedCount = segments.filter((s) => s.translationStatus === 'error').length;
+  const failedCount = useMemo(
+    () => segments.filter((s) => s.translationStatus === 'error').length,
+    [segments]
+  );
 
   useEffect(() => {
     const scroller = sectionRef.current?.closest('.workspace-body');
@@ -211,102 +323,14 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
 
       <div className="transcript-stream">
         {segments.map((seg) => (
-          <article key={seg.id} className="segment-card">
-            <div className="segment-meta">
-              <span>[{seg.formattedTime}]</span>
-              {seg.detectedLanguage && <span>{seg.detectedLanguage}</span>}
-            </div>
-
-            {seg.audioRetryPending ? (
-              <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
-                此段語音轉錄失敗
-                <button
-                  type="button"
-                  onClick={() => onRetryTranslation(seg.id)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '3px',
-                    color: 'var(--signal-fast)',
-                    fontSize: '0.78rem',
-                  }}
-                >
-                  <RefreshCw size={12} />
-                  重新轉錄
-                </button>
-              </span>
-            ) : (
-              <>
-                {viewMode !== 'translation' && (
-                  <p className="segment-verbatim">{seg.verbatimText}</p>
-                )}
-
-                {viewMode !== 'verbatim' && (
-                  <div
-                    className={`segment-translation ${
-                      viewMode === 'translation' ? 'is-only' : ''
-                    }`}
-                  >
-                    {seg.translationStatus === 'done' && seg.translatedText ? (
-                      seg.translatedText
-                    ) : seg.translationStatus === 'retrying' ? (
-                      <span
-                        className="translation-pending"
-                        style={{ color: 'var(--signal-amber)', flexWrap: 'wrap' }}
-                      >
-                        <RefreshCw size={12} />
-                        <span>
-                          {seg.retryInfo || 'API 速率保護，自動排程重試中⋯'}
-                        </span>
-                      </span>
-                    ) : seg.translationStatus === 'error' ||
-                      (seg.translationStatus === 'done' && !seg.translatedText) ? (
-                      <span className="translation-pending" style={{ flexWrap: 'wrap' }}>
-                        <span title={seg.translationError}>
-                          翻譯失敗
-                          {seg.translationError ? `（${seg.translationError}）` : ''}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onRetryTranslation(seg.id)}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '3px',
-                            color: 'var(--signal-fast)',
-                            fontSize: '0.78rem',
-                          }}
-                        >
-                          <RefreshCw size={12} />
-                          重試
-                        </button>
-                      </span>
-                    ) : (
-                      <span className="translation-pending">
-                        同步翻譯為{targetLanguage}中⋯
-                        {phase === 'COMPLETED' && (
-                          <button
-                            type="button"
-                            onClick={() => onRetryTranslation(seg.id)}
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '3px',
-                              color: 'var(--signal-fast)',
-                              fontSize: '0.78rem',
-                            }}
-                          >
-                            <RefreshCw size={12} />
-                            重試
-                          </button>
-                        )}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-          </article>
+          <TranscriptSegmentCard
+            key={seg.id}
+            seg={seg}
+            viewMode={viewMode}
+            targetLanguage={targetLanguage}
+            isCompleted={phase === 'COMPLETED'}
+            onRetryTranslation={onRetryTranslation}
+          />
         ))}
 
         {isLive && (
@@ -331,4 +355,4 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
       )}
     </section>
   );
-};
+});

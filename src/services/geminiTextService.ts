@@ -7,7 +7,7 @@ import {
   BATCH_TRANSCRIBE_MODEL,
   FAST_TEXT_MODEL,
   SUMMARY_AND_QA_MODEL,
-  createGeminiClient,
+  getCachedGeminiClient,
   resolveFastThinkingLevel,
   supportsMinimalThinking,
 } from '../config/geminiConfig';
@@ -450,7 +450,7 @@ export async function verifyGeminiApiKey(
   if (!trimmed) {
     throw new Error('請先輸入 Gemini API Key。');
   }
-  const ai = (options?.clientFactory ?? createGeminiClient)(trimmed);
+  const ai = (options?.clientFactory ?? getCachedGeminiClient)(trimmed);
   const timeoutMs = options?.timeoutMs ?? 10_000;
   const thinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
   const maxOutputTokens = supportsMinimalThinking(FAST_TEXT_MODEL) ? 16 : 64;
@@ -525,7 +525,7 @@ export async function transcribeWavFallbackFast(params: {
     inputLanguage,
     customVocabulary,
     retryBaseDelayMs,
-    clientFactory = createGeminiClient,
+    clientFactory = getCachedGeminiClient,
     onUsage,
     onRetry,
     retryDelayMs,
@@ -565,12 +565,57 @@ export async function transcribeWavFallbackFast(params: {
   return extractAudioTranscriptionText(response);
 }
 
+export interface ContextPair {
+  verbatim: string;
+  translated?: string;
+}
+
+const NON_SPEECH_HALLUCINATION_RE =
+  /^(?:\[(?:silence|noise|inaudible|music|applause|laughter|靜音|無聲|雜音|音樂)\]|\((?:silence|noise|inaudible|music|applause|laughter|靜音|無聲|雜音|音樂)\)|\.{2,}|…+)$/i;
+
+function isNonSpeechHallucination(text: string): boolean {
+  return NON_SPEECH_HALLUCINATION_RE.test(text.trim());
+}
+
+function formatRecentContextLines(
+  recentContext?: string[],
+  recentPairs?: ContextPair[]
+): string {
+  if (recentPairs && recentPairs.length > 0) {
+    return recentPairs
+      .filter((p) => p.verbatim.trim().length > 0)
+      .slice(-4)
+      .map((p, idx) => {
+        const trans = p.translated?.trim();
+        return trans
+          ? `${idx + 1}. 原文：${p.verbatim.trim()} => 譯文：${trans}`
+          : `${idx + 1}. 原文：${p.verbatim.trim()}`;
+      })
+      .join('\n');
+  }
+  if (recentContext && recentContext.length > 0) {
+    return recentContext
+      .filter((c) => c.trim().length > 0)
+      .slice(-4)
+      .map((c, idx) => `${idx + 1}. ${c.trim()}`)
+      .join('\n');
+  }
+  return '';
+}
+
 export function parseCustomVocabularyTerms(raw?: string, maxTerms = 1000): string[] {
-  return (raw ?? '')
-    .split(/[,，\n]/)
-    .map((t) => t.trim())
-    .filter(Boolean)
-    .slice(0, maxTerms);
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const part of (raw ?? '').split(/[,，;；\n]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(trimmed);
+    if (terms.length >= maxTerms) break;
+  }
+  return terms;
 }
 
 export function extractAudioTranscriptionText(response: unknown): string {
@@ -650,6 +695,21 @@ export function needsTranslationRepair(
   if (targetLanguage === '繁體中文') {
     const transHan = countMatches(translatedText, HAN_REGEX);
     const transLatinWords = translatedText.match(LATIN_WORD_REGEX) ?? [];
+    const srcKana = countMatches(verbatimText, KANA_REGEX);
+    const transKana = countMatches(translatedText, KANA_REGEX);
+    if (
+      srcKana >= 4 &&
+      ((transKana >= Math.ceil(srcKana * 0.6) &&
+        normalizeForCompare(translatedText) === normalizeForCompare(verbatimText)) ||
+        (transHan === 0 && transKana >= 3))
+    ) {
+      return true;
+    }
+    const srcHangul = countMatches(verbatimText, HANGUL_REGEX);
+    const transHangul = countMatches(translatedText, HANGUL_REGEX);
+    if (srcHangul >= 3 && transHangul >= 2) {
+      return true;
+    }
 
     // Already-Chinese code-switched utterances (e.g. "我們用 TypeScript 跟 Kubernetes 部署")
     if (
@@ -948,6 +1008,7 @@ export async function transcribeAndTranslateWavEco(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext?: string[];
+  recentPairs?: ContextPair[];
   overlapFromPrevious?: boolean;
   retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
@@ -963,6 +1024,7 @@ export async function transcribeAndTranslateWavEco(params: {
     targetLanguage,
     customVocabulary,
     recentContext = [],
+    recentPairs,
     overlapFromPrevious = false,
     retryBaseDelayMs,
     clientFactory,
@@ -976,24 +1038,23 @@ export async function transcribeAndTranslateWavEco(params: {
   const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 1000;
 
   const wavTimeoutMs = timeoutMs ?? 20_000;
-  const ai = clientFactory ? clientFactory(apiKey) : createGeminiClient(apiKey);
+  const ai = clientFactory
+    ? clientFactory(apiKey)
+    : getCachedGeminiClient(apiKey);
   const fastThinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
   const langHintStr = describeSourceLanguageHint(inputLanguage);
   const langHint = langHintStr ? `\n主要語音語言提示：${langHintStr}。` : '';
   const vocabHint = customVocabulary?.trim()
     ? `\n專有名詞詞庫提示：${customVocabulary.trim()}。`
     : '';
+  const formattedContext = formatRecentContextLines(recentContext, recentPairs);
   const overlapNote =
-    overlapFromPrevious && recentContext.length > 0
+    overlapFromPrevious && formattedContext
       ? '\n注意：本段開頭可能包含約 0.4 秒與上一句尾端重疊的緩衝音訊，若重疊字詞已出現在上一句結尾請避免重複輸出，但切勿漏掉任何新字詞。'
       : '';
-  const contextBlock =
-    recentContext.length > 0
-      ? `\n前文脈絡（僅供專有名詞、代名詞與語意連貫參考；請仍完整轉錄本段音訊實際聽到的所有內容）：\n${recentContext
-          .slice(-3)
-          .map((c, idx) => `${idx + 1}. ${c}`)
-          .join('\n')}${overlapNote}`
-      : '';
+  const contextBlock = formattedContext
+    ? `\n前文脈絡（僅供專有名詞、代名詞與語意連貫參考；請仍完整轉錄本段音訊實際聽到的所有內容）：\n${formattedContext}${overlapNote}`
+    : '';
 
   const translationRule =
     targetLanguage === '繁體中文'
@@ -1072,7 +1133,7 @@ export async function transcribeAndTranslateWavEco(params: {
       ...(hasExplicitRetryDelay ? { retryDelayMs: effectiveRetryDelayMs } : {}),
       timeoutMs: wavTimeoutMs,
     });
-    if (!fallbackVerbatim) {
+    if (!fallbackVerbatim || isNonSpeechHallucination(fallbackVerbatim)) {
       return { verbatimText: '', translatedText: '' };
     }
     try {
@@ -1083,6 +1144,7 @@ export async function transcribeAndTranslateWavEco(params: {
         targetLanguage,
         customVocabulary,
         recentContext,
+        recentPairs,
         clientFactory,
         onUsage,
         onRetry,
@@ -1102,8 +1164,8 @@ export async function transcribeAndTranslateWavEco(params: {
     }
   }
 
-  if (!parsed.verbatimText) {
-    return parsed;
+  if (!parsed.verbatimText || isNonSpeechHallucination(parsed.verbatimText)) {
+    return { verbatimText: '', translatedText: '' };
   }
 
   if (
@@ -1122,6 +1184,7 @@ export async function transcribeAndTranslateWavEco(params: {
         targetLanguage,
         customVocabulary,
         recentContext,
+        recentPairs,
         retryBaseDelayMs,
         clientFactory,
         onUsage,
@@ -1170,6 +1233,7 @@ export async function translateUtteranceFast(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext: string[];
+  recentPairs?: ContextPair[];
   retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
@@ -1184,8 +1248,9 @@ export async function translateUtteranceFast(params: {
     targetLanguage,
     customVocabulary,
     recentContext,
+    recentPairs,
     retryBaseDelayMs,
-    clientFactory = createGeminiClient,
+    clientFactory = getCachedGeminiClient,
     onUsage,
     onRetry,
     retryDelayMs,
@@ -1212,13 +1277,10 @@ export async function translateUtteranceFast(params: {
     ? `專有名詞詞庫參考（請保留正確專有名詞拼寫或使用慣用譯法）：${customVocabulary.trim()}\n\n`
     : '';
 
-  const contextBlock =
-    recentContext.length > 0
-      ? `前文脈絡（僅供專有名詞與指代參考，請勿重複翻譯前文）：\n${recentContext
-          .slice(-3)
-          .map((c, idx) => `${idx + 1}. ${c}`)
-          .join('\n')}\n\n`
-      : '';
+  const formattedContext = formatRecentContextLines(recentContext, recentPairs);
+  const contextBlock = formattedContext
+    ? `前文脈絡（僅供專有名詞與指代參考，請勿重複翻譯前文）：\n${formattedContext}\n\n`
+    : '';
 
   const langInstruction =
     targetLanguage === '繁體中文'
@@ -1325,6 +1387,7 @@ export async function translateSegmentBatch(params: {
   targetLanguage: TargetLanguage;
   customVocabulary?: string;
   recentContext: string[];
+  recentPairs?: ContextPair[];
   retryBaseDelayMs?: number;
   retryDelayMs?: number;
   timeoutMs?: number;
@@ -1339,10 +1402,11 @@ export async function translateSegmentBatch(params: {
     targetLanguage,
     customVocabulary,
     recentContext,
+    recentPairs,
     retryBaseDelayMs,
     retryDelayMs,
     timeoutMs = 15_000,
-    clientFactory = createGeminiClient,
+    clientFactory = getCachedGeminiClient,
     onUsage,
     onRetry,
   } = params;
@@ -1374,6 +1438,7 @@ export async function translateSegmentBatch(params: {
         targetLanguage,
         customVocabulary,
         recentContext,
+        recentPairs,
         retryBaseDelayMs,
         retryDelayMs,
         timeoutMs,
@@ -1402,13 +1467,10 @@ export async function translateSegmentBatch(params: {
   const vocabHint = customVocabulary?.trim()
     ? `專有名詞詞庫參考：${customVocabulary.trim()}\n\n`
     : '';
-  const contextBlock =
-    recentContext.length > 0
-      ? `前文脈絡（僅供專有名詞與語意連貫參考，請勿重複翻譯前文）：\n${recentContext
-          .slice(-3)
-          .map((c, idx) => `${idx + 1}. ${c}`)
-          .join('\n')}\n\n`
-      : '';
+  const formattedContext = formatRecentContextLines(recentContext, recentPairs);
+  const contextBlock = formattedContext
+    ? `前文脈絡（僅供專有名詞與語意連貫參考，請勿重複翻譯前文）：\n${formattedContext}\n\n`
+    : '';
 
   const payloadJson = JSON.stringify(
     lexicalItems.map((it) => ({ id: it.id, text: it.verbatimText }))
@@ -1467,6 +1529,11 @@ export async function translateSegmentBatch(params: {
     return outcomes;
   }
 
+  const runningPairs: ContextPair[] =
+    recentPairs && recentPairs.length > 0
+      ? recentPairs.slice(-4)
+      : recentContext.slice(-4).map((v) => ({ verbatim: v }));
+
   for (const item of lexicalItems) {
     const candidate = parsedMap.get(item.id) ?? '';
     if (
@@ -1479,6 +1546,7 @@ export async function translateSegmentBatch(params: {
       )
     ) {
       outcomes.set(item.id, { translatedText: candidate });
+      runningPairs.push({ verbatim: item.verbatimText, translated: candidate });
       continue;
     }
 
@@ -1489,7 +1557,8 @@ export async function translateSegmentBatch(params: {
         inputLanguage,
         targetLanguage,
         customVocabulary,
-        recentContext,
+        recentContext: runningPairs.map((p) => p.verbatim),
+        recentPairs: runningPairs.slice(-4),
         retryBaseDelayMs,
         retryDelayMs,
         timeoutMs,
@@ -1498,12 +1567,29 @@ export async function translateSegmentBatch(params: {
         onRetry,
       });
       outcomes.set(item.id, { translatedText: repaired });
+      runningPairs.push({ verbatim: item.verbatimText, translated: repaired });
     } catch (err) {
       outcomes.set(item.id, { error: formatTranslationErrorHint(err) });
+      runningPairs.push({ verbatim: item.verbatimText });
     }
   }
 
   return outcomes;
+}
+
+export interface AdaptivePacingConfig {
+  /** Fast burst spacing while rolling 60s request count is strictly below this threshold */
+  burstRequests: number;
+  /** Interval (ms) used during burst capacity */
+  burstIntervalMs: number;
+  /** Rolling 60s RPM threshold at/above which steadyIntervalMs is enforced */
+  highWaterRpm: number;
+  /** Intermediate interval (ms) between burstRequests and highWaterRpm */
+  mediumIntervalMs?: number;
+  /** Conservative interval (ms) enforced at high RPM or after a 429 cooldown */
+  steadyIntervalMs: number;
+  /** Duration (ms) to hold conservative steadyIntervalMs after applyCooldown() (default: 120000) */
+  penaltyDurationMs?: number;
 }
 
 export interface TranslationQueueOptions {
@@ -1511,6 +1597,8 @@ export interface TranslationQueueOptions {
   minIntervalMs?: number;
   /** Maximum job starts allowed per rolling 60s window (default: Infinity) */
   maxRequestsPerMinute?: number;
+  /** Optional adaptive burst-aware pacing that stays fast when idle and throttles under load or after 429 */
+  adaptivePacing?: AdaptivePacingConfig;
   /** Optional label for debug logging */
   label?: string;
   /** Notifies UI when the queue pauses/resumes for rate-limit pacing or 429 cooldown */
@@ -1524,16 +1612,18 @@ export interface TranslationQueueOptions {
 /**
  * Concurrency-bounded, optionally rate-limited background queue.
  * Defaults to sequential execution (maxConcurrency = 1) to protect Gemini Free Tier (~15 RPM),
- * while allowing explicit higher concurrency for legacy tests.
+ * while allowing explicit higher concurrency for Paid Tier or legacy tests.
  */
 export class ParallelTranslationQueue {
   private readonly maxConcurrency: number;
   private readonly minIntervalMs: number;
   private readonly maxRequestsPerMinute: number;
+  private readonly adaptivePacing?: AdaptivePacingConfig;
   private readonly onPacingStateChange?: TranslationQueueOptions['onPacingStateChange'];
   private activeCount = 0;
   private lastStartAtMs = 0;
   private cooldownUntilMs = 0;
+  private penaltyUntilMs = 0;
   private windowStarts: number[] = [];
   private pacingTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly queue: Array<() => Promise<void>> = [];
@@ -1547,6 +1637,7 @@ export class ParallelTranslationQueue {
       options.maxRequestsPerMinute > 0
         ? options.maxRequestsPerMinute
         : Infinity;
+    this.adaptivePacing = options?.adaptivePacing;
     this.onPacingStateChange = options?.onPacingStateChange;
   }
 
@@ -1560,26 +1651,93 @@ export class ParallelTranslationQueue {
    */
   applyCooldown(ms: number): void {
     if (ms <= 0) return;
-    const until = Date.now() + ms;
-    this.cooldownUntilMs = Math.max(this.cooldownUntilMs, until);
+    const now = Date.now();
+    this.cooldownUntilMs = Math.max(this.cooldownUntilMs, now + ms);
+    if (this.adaptivePacing) {
+      const penaltyMs = this.adaptivePacing.penaltyDurationMs ?? 120_000;
+      this.penaltyUntilMs = Math.max(this.penaltyUntilMs, now + penaltyMs);
+    }
+  }
+
+  /**
+   * Returns true when a job is active, queued, waiting on pacing, or in a 429 cooldown window.
+   */
+  isBusyOrThrottled(): boolean {
+    return (
+      this.activeCount > 0 ||
+      this.queue.length > 0 ||
+      this.pacingTimer !== null ||
+      Date.now() < this.cooldownUntilMs
+    );
+  }
+
+  /**
+   * When stopping recording, skips non-429 inter-request spacing if RPM headroom remains
+   * so tail translations finish immediately instead of stalling on the timer.
+   */
+  expediteIfSafe(): void {
+    if (!this.pacingTimer) return;
+    const now = Date.now();
+    if (now < this.cooldownUntilMs) return;
+    this.pruneWindow(now);
+    if (
+      Number.isFinite(this.maxRequestsPerMinute) &&
+      this.windowStarts.length >= this.maxRequestsPerMinute
+    ) {
+      return;
+    }
+    clearTimeout(this.pacingTimer);
+    this.pacingTimer = null;
+    this.lastStartAtMs = 0;
+    this.pump();
+  }
+
+  private pruneWindow(now: number): void {
+    const cutoff = now - 60_000;
+    while (this.windowStarts.length > 0 && this.windowStarts[0] <= cutoff) {
+      this.windowStarts.shift();
+    }
+  }
+
+  private getEffectiveMinIntervalMs(now: number): number {
+    if (!this.adaptivePacing) {
+      return this.minIntervalMs;
+    }
+    const {
+      burstRequests,
+      burstIntervalMs,
+      highWaterRpm,
+      mediumIntervalMs,
+      steadyIntervalMs,
+    } = this.adaptivePacing;
+    const recentRpm = this.windowStarts.length;
+    if (now < this.penaltyUntilMs || recentRpm >= highWaterRpm) {
+      return steadyIntervalMs;
+    }
+    if (recentRpm < burstRequests) {
+      return burstIntervalMs;
+    }
+    return mediumIntervalMs ?? Math.round((burstIntervalMs + steadyIntervalMs) / 2);
   }
 
   private getRequiredDelayMs(now: number): number {
+    if (this.adaptivePacing || Number.isFinite(this.maxRequestsPerMinute)) {
+      this.pruneWindow(now);
+    }
+
+    const effectiveMinInterval = this.getEffectiveMinIntervalMs(now);
     const intervalDelay =
-      this.minIntervalMs > 0 && this.lastStartAtMs > 0
-        ? Math.max(0, this.lastStartAtMs + this.minIntervalMs - now)
+      effectiveMinInterval > 0 && this.lastStartAtMs > 0
+        ? Math.max(0, this.lastStartAtMs + effectiveMinInterval - now)
         : 0;
     const cooldownDelay = Math.max(0, this.cooldownUntilMs - now);
 
     let rpmDelay = 0;
-    if (Number.isFinite(this.maxRequestsPerMinute)) {
-      const cutoff = now - 60_000;
-      while (this.windowStarts.length > 0 && this.windowStarts[0] <= cutoff) {
-        this.windowStarts.shift();
-      }
-      if (this.windowStarts.length >= this.maxRequestsPerMinute) {
-        rpmDelay = Math.max(0, this.windowStarts[0] + 60_000 - now);
-      }
+    if (
+      Number.isFinite(this.maxRequestsPerMinute) &&
+      this.windowStarts.length >= this.maxRequestsPerMinute
+    ) {
+      rpmDelay = Math.max(0, this.windowStarts[0] + 60_000 - now);
     }
 
     return Math.max(intervalDelay, cooldownDelay, rpmDelay);
@@ -1610,7 +1768,7 @@ export class ParallelTranslationQueue {
       if (!job) break;
       this.activeCount++;
       this.lastStartAtMs = now;
-      if (Number.isFinite(this.maxRequestsPerMinute)) {
+      if (this.adaptivePacing || Number.isFinite(this.maxRequestsPerMinute)) {
         this.windowStarts.push(now);
       }
       this.onPacingStateChange?.({
@@ -1649,6 +1807,7 @@ export class ParallelTranslationQueue {
       this.pacingTimer = null;
     }
     this.cooldownUntilMs = 0;
+    this.penaltyUntilMs = 0;
     this.queue.length = 0;
     this.onPacingStateChange?.({
       isThrottled: false,
@@ -1842,6 +2001,7 @@ export async function streamStructuredSummary(params: {
   apiKey: string;
   segments: TranscriptSegment[];
   targetLanguage?: TargetLanguage;
+  customVocabulary?: string;
   onChunk: (accumulatedMarkdown: string) => void;
   signal?: AbortSignal;
   retryBaseDelayMs?: number;
@@ -1852,10 +2012,11 @@ export async function streamStructuredSummary(params: {
     apiKey,
     segments,
     targetLanguage = '繁體中文',
+    customVocabulary,
     onChunk,
     signal,
     retryBaseDelayMs,
-    clientFactory = createGeminiClient,
+    clientFactory = getCachedGeminiClient,
     onUsage,
   } = params;
   if (signal?.aborted) {
@@ -1881,10 +2042,13 @@ export async function streamStructuredSummary(params: {
   const ai = clientFactory(apiKey);
   const transcriptBody = validSegments.map((s) => s.verbatimText).join('\n');
   const summaryPrompt = buildSummaryPrompt(targetLanguage);
+  const vocabBlock = customVocabulary?.trim()
+    ? `\n專有名詞詞庫參考（請確保摘要/專有名詞拼寫與此一致）：${customVocabulary.trim()}\n`
+    : '';
 
   return consumeStreamWithRetry({
     ai,
-    contents: `${summaryPrompt}
+    contents: `${summaryPrompt}${vocabBlock}
 
 ---
 錄音逐字稿原文：
@@ -1907,6 +2071,7 @@ export async function streamFollowUpAnswer(params: {
   chatHistory: ChatMessage[];
   question: string;
   targetLanguage?: TargetLanguage;
+  customVocabulary?: string;
   onChunk: (accumulatedAnswer: string) => void;
   signal?: AbortSignal;
   retryBaseDelayMs?: number;
@@ -1920,10 +2085,11 @@ export async function streamFollowUpAnswer(params: {
     chatHistory,
     question,
     targetLanguage = '繁體中文',
+    customVocabulary,
     onChunk,
     signal,
     retryBaseDelayMs,
-    clientFactory = createGeminiClient,
+    clientFactory = getCachedGeminiClient,
     onUsage,
   } = params;
   if (signal?.aborted) {
@@ -1945,13 +2111,17 @@ export async function streamFollowUpAnswer(params: {
           .join('\n')}\n`
       : '';
 
+  const vocabBlock = customVocabulary?.trim()
+    ? `\n專有名詞詞庫參考：${customVocabulary.trim()}\n`
+    : '';
+
   const replyLangLabel =
     targetLanguage === '繁體中文' ? '台灣繁體中文' : targetLanguage;
 
   const prompt = `你是一位精準快速的錄音內容分析助手。請根據下方提供的「錄音逐字稿」與「摘要」回答使用者的追問。
 規則：
 1. 請以「${replyLangLabel}」簡潔回答，直擊重點，請勿標註時間戳記。
-2. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。
+2. 若錄音中完全沒有提及該資訊，請誠實說明錄音未提及，不要編造。${vocabBlock}
 
 ---
 錄音摘要：

@@ -114,6 +114,8 @@ export interface TranslationBatchSchedulerOptions {
   maxBatchChars?: number;
   /** Segment count ceiling that triggers immediate flush (default: 3) */
   maxBatchSize?: number;
+  /** Optional predicate; when true, holds back early sentence flushes so segments coalesce into larger batches */
+  isQueueBusy?: () => boolean;
   onDispatchBatch: (
     segments: TranscriptSegment[],
     reason: BatchDispatchReason
@@ -130,6 +132,7 @@ export class TranslationBatchScheduler {
   private readonly minSentenceFlushChars: number;
   private readonly maxBatchChars: number;
   private readonly maxBatchSize: number;
+  private readonly isQueueBusy?: () => boolean;
   private readonly onDispatchBatch: (
     segments: TranscriptSegment[],
     reason: BatchDispatchReason
@@ -145,6 +148,7 @@ export class TranslationBatchScheduler {
     this.minSentenceFlushChars = options.minSentenceFlushChars ?? 100;
     this.maxBatchChars = options.maxBatchChars ?? 220;
     this.maxBatchSize = Math.max(1, options.maxBatchSize ?? 3);
+    this.isQueueBusy = options.isQueueBusy;
     this.onDispatchBatch = options.onDispatchBatch;
   }
 
@@ -164,6 +168,7 @@ export class TranslationBatchScheduler {
     }
 
     if (
+      !this.isQueueBusy?.() &&
       totalChars >= this.minSentenceFlushChars &&
       SENTENCE_END_REGEX.test(segment.verbatimText.trim())
     ) {

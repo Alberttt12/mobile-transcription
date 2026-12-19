@@ -6,7 +6,7 @@ import {
   Modality,
   type Session,
 } from '@google/genai';
-import { LIVE_TRANSCRIBE_MODEL, createGeminiClient } from '../config/geminiConfig';
+import { LIVE_TRANSCRIBE_MODEL, getCachedGeminiClient } from '../config/geminiConfig';
 import type { ApiTokenUsageDelta } from '../types/usage';
 import { logInterimCommit, logLiveEvent } from './debugLogger';
 import { extractGenerateContentUsage } from './usageMonitor';
@@ -16,7 +16,11 @@ export { LIVE_TRANSCRIBE_MODEL };
 export interface LiveTranscriberCallbacks {
   onSetupReady: () => void;
   onInterimTranscript: (text: string) => void;
-  onFinalSegment: (text: string, languageCode?: string) => void;
+  onFinalSegment: (
+    text: string,
+    languageCode?: string,
+    utteranceStartAtMs?: number
+  ) => void;
   onStatusNotice?: (notice: string) => void;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
   onError: (err: Error) => void;
@@ -232,6 +236,8 @@ const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
 const MAX_PENDING_ROTATION_CHUNKS = 150;
 const SENTENCE_END_REGEX = /[.!?。？！]["'”’」』]?\s*$/;
+const NON_SPEECH_HALLUCINATION_RE =
+  /^(?:\[(?:silence|noise|inaudible|music|applause|laughter|靜音|無聲|雜音|音樂)\]|\((?:silence|noise|inaudible|music|applause|laughter|靜音|無聲|雜音|音樂)\)|\.{2,}|…+)$/i;
 
 export class GeminiLiveTranscriber {
   private readonly ai: GoogleGenAI;
@@ -253,9 +259,11 @@ export class GeminiLiveTranscriber {
   private isActiveSetupComplete = false;
   private isStopping = false;
   private isRotating = false;
+  private hasUnflushedAudio = false;
   private latestInterimText = '';
   private lastFinalizedText = '';
   private retiringInterimText = '';
+  private retiringUtteranceStartAtMs: number | null = null;
   private retiringSessionFinalized = false;
   private rotationTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingRotationChunks: string[] = [];
@@ -276,7 +284,7 @@ export class GeminiLiveTranscriber {
   private retiringSession: Session | null = null;
 
   constructor(options: LiveTranscriberOptions) {
-    const factory = options.clientFactory ?? createGeminiClient;
+    const factory = options.clientFactory ?? getCachedGeminiClient;
     this.ai = factory(options.apiKey);
     this.languageCodes = (options.languageCodes ?? [])
       .map((code) => code.trim())
@@ -578,23 +586,48 @@ export class GeminiLiveTranscriber {
       if (isFromRetiring) {
         this.retiringSessionFinalized = true;
         const prevInterimChars = this.retiringInterimText.length;
+        const retiringStartAtMs = this.retiringUtteranceStartAtMs ?? undefined;
         this.retiringInterimText = '';
+        this.retiringUtteranceStartAtMs = null;
+        if (this.retiringDrainTimer) {
+          clearTimeout(this.retiringDrainTimer);
+          this.retiringDrainTimer = null;
+        }
+        if (this.retiringSession === sourceSession) {
+          this.retiringSession = null;
+        }
         if (finalized) {
           this.emitFinalizedText(
             finalized,
             langCode,
             'server-final',
             socketTracker,
-            prevInterimChars
+            prevInterimChars,
+            retiringStartAtMs
           );
+        }
+        socketTracker.flush();
+        if (sourceSession) {
+          try {
+            sourceSession.close();
+          } catch {
+            // Ignore close error on drained retiring socket
+          }
         }
         return;
       }
 
       const prevInterimChars = this.latestInterimText.length;
+      const segmentStartAtMs = this.utteranceStartAtMs ?? undefined;
       this.latestInterimText = '';
       this.resetUtteranceCadence();
       this.releaseCadenceHold();
+      if (
+        this.pendingCadenceChunks.length === 0 &&
+        this.pendingRotationChunks.length === 0
+      ) {
+        this.hasUnflushedAudio = false;
+      }
       this.callbacks.onInterimTranscript('');
       if (finalized) {
         this.emitFinalizedText(
@@ -602,7 +635,8 @@ export class GeminiLiveTranscriber {
           langCode,
           'server-final',
           socketTracker,
-          prevInterimChars
+          prevInterimChars,
+          segmentStartAtMs
         );
       }
       this.flushSignalCallback?.();
@@ -708,6 +742,7 @@ export class GeminiLiveTranscriber {
 
           if (!isUnexpectedDrop && retiringSession) {
             this.retiringInterimText = this.latestInterimText.trim();
+            this.retiringUtteranceStartAtMs = this.utteranceStartAtMs;
             this.retiringSessionFinalized = false;
             this.latestInterimText = '';
             this.callbacks.onInterimTranscript('');
@@ -734,15 +769,20 @@ export class GeminiLiveTranscriber {
                   this.retiringSession = null;
                 }
                 const leftover = this.retiringInterimText.trim();
+                const retiringStartAtMs =
+                  this.retiringUtteranceStartAtMs ?? undefined;
                 const alreadyFinalized = this.retiringSessionFinalized;
                 this.retiringInterimText = '';
+                this.retiringUtteranceStartAtMs = null;
                 this.retiringSessionFinalized = false;
                 if (!alreadyFinalized && leftover) {
                   this.emitFinalizedText(
                     leftover,
                     undefined,
                     'rotation-drain',
-                    retiringTracker
+                    retiringTracker,
+                    leftover.length,
+                    retiringStartAtMs
                   );
                 }
                 retiringTracker?.flush();
@@ -751,21 +791,26 @@ export class GeminiLiveTranscriber {
                 } catch {
                   // Ignore close error on retiring socket
                 }
-              }, 800);
+              }, 1400);
             } catch {
               if (this.retiringSession === retiringSession) {
                 this.retiringSession = null;
               }
               const leftover = this.retiringInterimText.trim();
+              const retiringStartAtMs =
+                this.retiringUtteranceStartAtMs ?? undefined;
               const alreadyFinalized = this.retiringSessionFinalized;
               this.retiringInterimText = '';
+              this.retiringUtteranceStartAtMs = null;
               this.retiringSessionFinalized = false;
               if (!alreadyFinalized && leftover) {
                 this.emitFinalizedText(
                   leftover,
                   undefined,
                   'rotation-drain',
-                  retiringTracker
+                  retiringTracker,
+                  leftover.length,
+                  retiringStartAtMs
                 );
               }
               retiringTracker?.flush();
@@ -810,6 +855,7 @@ export class GeminiLiveTranscriber {
   }
 
   private writeAudioChunk(base64Pcm: string): void {
+    this.hasUnflushedAudio = true;
     if (!this.activeSession || !this.isActiveSetupComplete) {
       if (this.pendingRotationChunks.length < MAX_PENDING_ROTATION_CHUNKS) {
         this.pendingRotationChunks.push(base64Pcm);
@@ -935,6 +981,7 @@ export class GeminiLiveTranscriber {
     if (this.isStopping) return;
 
     if (this.isCadenceHolding) {
+      this.hasUnflushedAudio = true;
       if (this.pendingCadenceChunks.length < 40) {
         this.pendingCadenceChunks.push(base64Pcm);
       }
@@ -1005,6 +1052,7 @@ export class GeminiLiveTranscriber {
    * 4. Promotes any uncommitted interim hypothesis so trailing words are preserved.
    */
   async stopAndFlush(): Promise<void> {
+    const trailingStartAtMs = this.utteranceStartAtMs ?? undefined;
     this.releaseCadenceHold();
     this.resetUtteranceCadence();
     this.isStopping = true;
@@ -1015,9 +1063,20 @@ export class GeminiLiveTranscriber {
 
     const session = this.activeSession;
     if (!session) {
-      this.promoteRemainingInterim('stop-flush');
+      this.promoteRemainingInterim('stop-flush', trailingStartAtMs);
       this.activeUsageTracker?.flush();
       this.activeUsageTracker = null;
+      return;
+    }
+
+    const needsWait = this.hasUnflushedAudio || this.latestInterimText.trim().length > 0;
+    if (!needsWait) {
+      try {
+        session.sendRealtimeInput({ audioStreamEnd: true });
+      } catch {
+        // Socket may have already closed
+      }
+      this.close();
       return;
     }
 
@@ -1044,7 +1103,7 @@ export class GeminiLiveTranscriber {
     ]);
 
     this.flushSignalCallback = null;
-    this.promoteRemainingInterim('stop-flush');
+    this.promoteRemainingInterim('stop-flush', trailingStartAtMs);
     this.close();
   }
 
@@ -1058,10 +1117,11 @@ export class GeminiLiveTranscriber {
       | 'reconnect-exhausted'
       | 'stop-flush',
     tracker: LiveSocketUsageTracker | null,
-    prevInterimChars?: number
+    prevInterimChars?: number,
+    utteranceStartAtMs?: number
   ): void {
     const finalized = text.trim();
-    if (!finalized) return;
+    if (!finalized || NON_SPEECH_HALLUCINATION_RE.test(finalized)) return;
     if (source !== 'server-final' && finalized === this.lastFinalizedText) {
       return;
     }
@@ -1072,13 +1132,15 @@ export class GeminiLiveTranscriber {
       chars: finalized.length,
       prevInterimChars,
     });
-    this.callbacks.onFinalSegment(finalized, languageCode);
+    this.callbacks.onFinalSegment(finalized, languageCode, utteranceStartAtMs);
   }
 
   private promoteRemainingInterim(
-    source: 'reconnect-flush' | 'reconnect-exhausted' | 'stop-flush'
+    source: 'reconnect-flush' | 'reconnect-exhausted' | 'stop-flush',
+    utteranceStartAtMs?: number
   ): void {
     const leftover = this.latestInterimText.trim();
+    const startAt = utteranceStartAtMs ?? this.utteranceStartAtMs ?? undefined;
     this.latestInterimText = '';
     this.callbacks.onInterimTranscript('');
     if (leftover) {
@@ -1087,7 +1149,8 @@ export class GeminiLiveTranscriber {
         undefined,
         source,
         this.activeUsageTracker,
-        leftover.length
+        leftover.length,
+        startAt
       );
     }
   }
@@ -1095,6 +1158,7 @@ export class GeminiLiveTranscriber {
   close(): void {
     this.isStopping = true;
     this.isActiveSetupComplete = false;
+    this.hasUnflushedAudio = false;
     this.cancelPendingConnect?.();
     this.cancelPendingConnect = null;
     this.cancelReconnectDelay?.();
@@ -1107,6 +1171,7 @@ export class GeminiLiveTranscriber {
     this.pendingCadenceChunks = [];
     this.pendingRotationChunks = [];
     this.retiringInterimText = '';
+    this.retiringUtteranceStartAtMs = null;
     this.retiringSessionFinalized = false;
     this.resetUtteranceCadence();
     if (this.rotationTimer) {

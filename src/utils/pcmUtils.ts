@@ -113,12 +113,100 @@ export function downsampleTo16kInt16(
 }
 
 /**
+ * Lightweight 1st-order high-pass filter (y[n] = alpha * (y[n-1] + x[n] - x[n-1]))
+ * used for DC blocking (~20Hz) and speech-band energy estimation (~85Hz).
+ */
+export class HighPassFilter1P {
+  private readonly cutoffHz: number;
+  private prevInput = 0;
+  private prevOutput = 0;
+
+  constructor(cutoffHz = 85) {
+    this.cutoffHz = cutoffHz;
+  }
+
+  processSample(sample: number, sampleRate: number): number {
+    const alpha = 1 / (1 + (2 * Math.PI * this.cutoffHz) / sampleRate);
+    const out = alpha * (this.prevOutput + sample - this.prevInput);
+    this.prevInput = sample;
+    this.prevOutput = out;
+    return out;
+  }
+
+  reset(): void {
+    this.prevInput = 0;
+    this.prevOutput = 0;
+  }
+}
+
+/**
+ * Computes speech-band RMS after applying a 1st-order high-pass filter (default 85Hz)
+ * so DC offset, wind, AC hum, and handling rumble do not inflate VAD energy.
+ */
+export function computeSpeechBandRms(
+  samples: Float32Array,
+  sampleRate: number,
+  cutoffHz = 85
+): number {
+  if (samples.length === 0) return 0;
+  const hp = new HighPassFilter1P(cutoffHz);
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const filtered = hp.processSample(samples[i], sampleRate);
+    sumSq += filtered * filtered;
+  }
+  return Math.min(1, Math.sqrt(sumSq / samples.length) * RMS_DISPLAY_GAIN);
+}
+
+export interface QuietNormalizeOptions {
+  minPeak?: number;
+  quietCeiling?: number;
+  targetPeak?: number;
+  maxGain?: number;
+}
+
+/**
+ * Softly normalizes quiet speech PCM chunks without amplifying pure silence or mutating inputs.
+ */
+export function normalizeQuietPcmChunks(
+  chunks: Int16Array[],
+  options?: QuietNormalizeOptions
+): Int16Array[] {
+  const minPeak = options?.minPeak ?? 600;
+  const quietCeiling = options?.quietCeiling ?? 11000;
+  const targetPeak = options?.targetPeak ?? 22000;
+  const maxGain = options?.maxGain ?? 4.0;
+
+  let peak = 0;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      const abs = Math.abs(chunk[i]);
+      if (abs > peak) peak = abs;
+    }
+  }
+
+  if (peak < minPeak || peak >= quietCeiling) {
+    return chunks;
+  }
+
+  const gain = Math.min(maxGain, targetPeak / peak);
+  return chunks.map((chunk) => {
+    const out = new Int16Array(chunk.length);
+    for (let i = 0; i < chunk.length; i++) {
+      const scaled = Math.round(chunk[i] * gain);
+      out[i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
+    }
+    return out;
+  });
+}
+
+/**
  * Encodes Int16Array buffer (little-endian) to Base64 string for Gemini Live API audio/pcm;rate=16000.
  */
 export function int16ToBase64(pcm16: Int16Array): string {
   const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
   let binary = '';
-  const chunkSize = 0x8000;
+  const chunkSize = 0x2000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const slice = bytes.subarray(i, i + chunkSize);
     binary += String.fromCharCode(...slice);

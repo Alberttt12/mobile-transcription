@@ -58,7 +58,7 @@ const BAR_WEIGHTS = [
   0.5, 0.76, 0.64, 0.42,
 ];
 
-export const RecorderDock: React.FC<RecorderDockProps> = ({
+export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
   phase,
   elapsedMs,
   audioRms,
@@ -323,4 +323,4 @@ export const RecorderDock: React.FC<RecorderDockProps> = ({
       </div>
     </footer>
   );
-};
+});

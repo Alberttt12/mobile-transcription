@@ -15,6 +15,7 @@ import {
   getGeminiModelDisplayName,
 } from '../config/geminiConfig';
 import type {
+  ApiRateTier,
   AppSettings,
   InputLanguageMode,
   TargetLanguage,
@@ -29,7 +30,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   isOpen,
   settings,
   onSave,
@@ -312,10 +313,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </p>
         </div>
 
+        <div className="field-group">
+          <label className="field-label" htmlFor="select-api-rate-tier">
+            API 速率與並行策略
+          </label>
+          <select
+            id="select-api-rate-tier"
+            className="select-input"
+            value={draft.apiRateTier ?? 'auto'}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                apiRateTier: e.target.value as ApiRateTier,
+              })
+            }
+          >
+            <option value="auto">
+              智慧速率保護（預設・空閒極速、高頻／遇 429 自動降速）
+            </option>
+            <option value="paid">
+              付費高速平行（最高 3 路平行轉譯・適合 Paid Tier 金鑰）
+            </option>
+          </select>
+          <p className="field-hint">
+            預設會在空閒時加速翻譯、連續高頻或遇 429 時自動切換保守間隔；若已綁定帳單可選「付費高速平行」。
+          </p>
+        </div>
+
         <button id="btn-save-settings" type="submit" className="solid-btn">
           儲存設定
         </button>
       </form>
     </div>
   );
-};
+});

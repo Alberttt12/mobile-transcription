@@ -13,7 +13,7 @@ interface HistoryDrawerProps {
   onClearAll: () => void;
 }
 
-export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
+export const HistoryDrawer: React.FC<HistoryDrawerProps> = React.memo(({
   isOpen,
   records,
   activeRecordId,
@@ -213,4 +213,4 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
       </div>
     </div>
   );
-};
+});

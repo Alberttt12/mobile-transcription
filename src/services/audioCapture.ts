@@ -1,4 +1,8 @@
-import { downsampleTo16kInt16, int16ToBase64 } from '../utils/pcmUtils';
+import {
+  downsampleTo16kInt16,
+  int16ToBase64,
+  normalizeQuietPcmChunks,
+} from '../utils/pcmUtils';
 
 export interface PcmChunkEvent {
   readonly base64Pcm: string;
@@ -41,6 +45,12 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._phase = 0;
     this._rmsAccum = 0;
     this._rmsCount = 0;
+    this._dcPrevIn = 0;
+    this._dcPrevOut = 0;
+    this._hpPrevIn = 0;
+    this._hpPrevOut = 0;
+    this._dcAlpha = 1 / (1 + (2 * Math.PI * 20) / sampleRate);
+    this._hpAlpha = 1 / (1 + (2 * Math.PI * 85) / sampleRate);
   }
 
   _pushSample(sample) {
@@ -77,8 +87,18 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     const ratio = sampleRate / this._targetRate;
 
     for (let i = 0; i < channel.length; i++) {
-      const s = channel[i];
-      this._rmsAccum += s * s;
+      const raw = channel[i];
+
+      // 1st-order ~20Hz DC blocker on output PCM path
+      const s = this._dcAlpha * (this._dcPrevOut + raw - this._dcPrevIn);
+      this._dcPrevIn = raw;
+      this._dcPrevOut = s;
+
+      // 1st-order ~85Hz high-pass filter for speech-band VAD RMS energy
+      const hp = this._hpAlpha * (this._hpPrevOut + raw - this._hpPrevIn);
+      this._hpPrevIn = raw;
+      this._hpPrevOut = hp;
+      this._rmsAccum += hp * hp;
       this._rmsCount++;
 
       if (ratio <= 1.001) {
@@ -110,8 +130,15 @@ registerProcessor('pcm-16k-capture-processor', Pcm16kCaptureProcessor);
  * Encodes an array of 16kHz Int16 mono PCM chunks into a standard RIFF WAV Base64 string.
  * Used purely in-memory as an ultra-fast fallback for very short clips if Live VAD didn't flush.
  */
-export function encodePcmChunksToWavBase64(chunks: Int16Array[], sampleRate = 16000): string {
-  const totalSamples = chunks.reduce((acc, c) => acc + c.length, 0);
+export function encodePcmChunksToWavBase64(
+  chunks: Int16Array[],
+  sampleRate = 16000,
+  options?: { normalizeQuiet?: boolean }
+): string {
+  const effectiveChunks = options?.normalizeQuiet
+    ? normalizeQuietPcmChunks(chunks)
+    : chunks;
+  const totalSamples = effectiveChunks.reduce((acc, c) => acc + c.length, 0);
   const dataByteLength = totalSamples * 2;
   const buffer = new ArrayBuffer(44 + dataByteLength);
   const view = new DataView(buffer);
@@ -138,14 +165,14 @@ export function encodePcmChunksToWavBase64(chunks: Int16Array[], sampleRate = 16
 
   let sampleOffset = 0;
   const pcmOut = new Int16Array(buffer, 44, totalSamples);
-  for (const chunk of chunks) {
+  for (const chunk of effectiveChunks) {
     pcmOut.set(chunk, sampleOffset);
     sampleOffset += chunk.length;
   }
 
   const bytes = new Uint8Array(buffer);
   let binary = '';
-  const step = 0x8000;
+  const step = 0x2000;
   for (let i = 0; i < bytes.length; i += step) {
     binary += String.fromCharCode(...bytes.subarray(i, i + step));
   }
@@ -465,7 +492,9 @@ export class MobileAudioCapture {
    */
   exportFallbackWavBase64(): string | null {
     if (!this.hasAudibleSignal()) return null;
-    return encodePcmChunksToWavBase64(this.recentPcmChunks, 16000);
+    return encodePcmChunksToWavBase64(this.recentPcmChunks, 16000, {
+      normalizeQuiet: true,
+    });
   }
 
   clearFallbackBuffer(): void {

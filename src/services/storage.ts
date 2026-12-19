@@ -80,6 +80,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customVocabulary: '',
   transcriptionMode: 'live',
   vadEnabled: true,
+  apiRateTier: 'auto',
 };
 
 export function loadAppSettings(): AppSettings {
@@ -98,6 +99,7 @@ export function loadAppSettings(): AppSettings {
         ? parsed.inputLanguage
         : 'en-US';
     const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
+    const validRateTier = parsed.apiRateTier === 'paid' ? 'paid' : 'auto';
 
     return {
       apiKey:
@@ -110,6 +112,7 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.customVocabulary === 'string' ? parsed.customVocabulary : '',
       transcriptionMode: validMode,
       vadEnabled: typeof parsed.vadEnabled === 'boolean' ? parsed.vadEnabled : true,
+      apiRateTier: validRateTier,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

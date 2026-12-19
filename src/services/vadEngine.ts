@@ -12,6 +12,8 @@ export interface VadStats {
 class AdaptiveThresholdTracker {
   private readonly minOnsetRms: number;
   private noiseFloorRms = 0.01;
+  private speakingWindowFrames = 0;
+  private speakingWindowMinRms = Infinity;
 
   constructor(minOnsetRms = 0.024) {
     this.minOnsetRms = minOnsetRms;
@@ -38,8 +40,33 @@ class AdaptiveThresholdTracker {
     }
   }
 
+  observeSpeakingFrame(rms: number): void {
+    this.speakingWindowFrames++;
+    if (rms < this.speakingWindowMinRms) {
+      this.speakingWindowMinRms = rms;
+    }
+    if (this.speakingWindowFrames >= 30) {
+      if (
+        this.speakingWindowMinRms > this.noiseFloorRms * 1.05 &&
+        this.speakingWindowMinRms < 0.055
+      ) {
+        const updated =
+          this.noiseFloorRms * 0.65 + this.speakingWindowMinRms * 0.35;
+        this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+      }
+      this.speakingWindowFrames = 0;
+      this.speakingWindowMinRms = Infinity;
+    }
+  }
+
+  resetSpeakingWindow(): void {
+    this.speakingWindowFrames = 0;
+    this.speakingWindowMinRms = Infinity;
+  }
+
   reset(): void {
     this.noiseFloorRms = 0.01;
+    this.resetSpeakingWindow();
   }
 }
 
@@ -89,6 +116,7 @@ export class LiveVadStreamGate {
     this.totalChunks++;
 
     if (this.isSpeaking) {
+      this.tracker.observeSpeakingFrame(chunk.rms);
       this.forwardedChunks++;
       this.onForwardChunk(chunk.base64Pcm, chunk.rms);
 
@@ -105,6 +133,7 @@ export class LiveVadStreamGate {
 
         if (this.trailingSilenceChunks >= this.hangoverMax) {
           this.isSpeaking = false;
+          this.tracker.resetSpeakingWindow();
           this.trailingSilenceChunks = 0;
           const seedCount = Math.min(
             this.preRollMax,
@@ -295,6 +324,7 @@ export class EcoVadSegmenter {
       return;
     }
 
+    this.tracker.observeSpeakingFrame(chunk.rms);
     this.utteranceFrames.push({ pcm16: chunk.pcm16, rms: chunk.rms });
     if (chunk.rms >= this.tracker.sustainThreshold) {
       this.speechActiveChunks++;
@@ -346,6 +376,7 @@ export class EcoVadSegmenter {
       }
 
       this.isSpeaking = false;
+      this.tracker.resetSpeakingWindow();
       this.utteranceFrames = [];
       this.currentUtteranceHasOverlap = false;
       this.currentOverlapCount = 0;
@@ -495,6 +526,7 @@ export class EcoVadSegmenter {
     }
 
     this.isSpeaking = false;
+    this.tracker.resetSpeakingWindow();
     this.utteranceFrames = [];
     this.preRollFrames = [];
     this.currentUtteranceHasOverlap = false;
@@ -514,7 +546,8 @@ export class EcoVadSegmenter {
     this.emittedChunks += Math.max(0, frames.length - overlapCount);
     const wavBase64 = encodePcmChunksToWavBase64(
       frames.map((f) => f.pcm16),
-      16000
+      16000,
+      { normalizeQuiet: true }
     );
     const durationMs = frames.length * 100;
     logVadChunk({

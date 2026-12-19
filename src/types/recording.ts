@@ -53,6 +53,8 @@ export interface RecordingSessionRecord {
   latencyMetrics?: LatencyMetrics;
 }
 
+export type ApiRateTier = 'auto' | 'paid';
+
 export interface AppSettings {
   apiKey: string;
   inputLanguage: InputLanguageMode;
@@ -60,6 +62,7 @@ export interface AppSettings {
   customVocabulary: string; // comma-separated domain terms
   transcriptionMode: TranscriptionMode;
   vadEnabled: boolean;
+  apiRateTier?: ApiRateTier;
 }
 
 export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {

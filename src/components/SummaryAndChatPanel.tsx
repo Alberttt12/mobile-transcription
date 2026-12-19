@@ -18,7 +18,7 @@ interface SummaryAndChatPanelProps {
   onAskQuestion: (question: string) => void;
 }
 
-export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
+export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = React.memo(({
   summaryMarkdown,
   isSummarizing,
   canRegenerateSummary,
@@ -152,4 +152,4 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = ({
       </div>
     </section>
   );
-};
+});

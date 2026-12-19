@@ -169,6 +169,34 @@ export function createGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
+const MAX_CACHED_CLIENTS = 4;
+const geminiClientCache = new Map<string, GoogleGenAI>();
+
+/**
+ * Returns a cached GoogleGenAI client for the given API key (bounded to 4 entries)
+ * to avoid repeatedly instantiating SDK clients on every translation, Eco, or summary request.
+ */
+export function getCachedGeminiClient(apiKey: string): GoogleGenAI {
+  const trimmed = apiKey.trim();
+  const cacheKey = `${GEMINI_API_VERSION}:${trimmed}`;
+  const existing = geminiClientCache.get(cacheKey);
+  if (existing) {
+    // Refresh insertion order for simple LRU eviction
+    geminiClientCache.delete(cacheKey);
+    geminiClientCache.set(cacheKey, existing);
+    return existing;
+  }
+  const client = createGeminiClient(trimmed);
+  if (geminiClientCache.size >= MAX_CACHED_CLIENTS) {
+    const oldestKey = geminiClientCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      geminiClientCache.delete(oldestKey);
+    }
+  }
+  geminiClientCache.set(cacheKey, client);
+  return client;
+}
+
 /**
  * `gemini-helium` supports all 5 thinking levels including `ThinkingLevel.MINIMAL`.
  * Gemini 4 models (`gemini-4-*`, including hydrogen/neon/carbon) and `gemini-3.8-flash`

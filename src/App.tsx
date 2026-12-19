@@ -21,12 +21,14 @@ import {
 import {
   formatTranslationErrorHint,
   ParallelTranslationQueue,
+  parseCustomVocabularyTerms,
   streamFollowUpAnswer,
   streamStructuredSummary,
   transcribeAndTranslateWavEco,
   transcribeWavFallbackFast,
   translateSegmentBatch,
   trimBoundaryOverlap,
+  type ContextPair,
   type RetryEventInfo,
 } from './services/geminiTextService';
 import { logInterimCommit } from './services/debugLogger';
@@ -57,6 +59,7 @@ import {
 import { EcoVadSegmenter, LiveVadStreamGate } from './services/vadEngine';
 import {
   resolveBcp47LanguageCodes,
+  type ApiRateTier,
   type AppSettings,
   type ChatMessage,
   type InputLanguageMode,
@@ -214,37 +217,86 @@ export const App: React.FC = () => {
   const retryingEcoIdsRef = useRef<Set<string>>(new Set());
   const inFlightTranslationIdsRef = useRef<Set<string>>(new Set());
   const translationBatcherRef = useRef<TranslationBatchScheduler | null>(null);
+  const lastRenderedSecRef = useRef<number>(-1);
+  const lastRenderedRmsRef = useRef<number>(0);
+  const updateAudioRmsThrottled = useCallback((rms: number) => {
+    const prev = lastRenderedRmsRef.current;
+    if (prev < 0.012 && rms < 0.012) return;
+    if (Math.abs(rms - prev) < 0.018) return;
+    lastRenderedRmsRef.current = rms;
+    setAudioRms(rms);
+  }, []);
   const createRateLimitedQueue = useCallback(
-    (label: 'translation' | 'eco') =>
-      new ParallelTranslationQueue(1, {
+    (label: 'translation' | 'eco', tier: ApiRateTier = 'auto') => {
+      const onPacingStateChange = ({
+        isThrottled,
+        waitMs,
+      }: {
+        isThrottled: boolean;
+        waitMs: number;
+      }) => {
+        if (isThrottled && waitMs >= 1000) {
+          const secs = Math.max(1, Math.ceil(waitMs / 1000));
+          setRateLimitNotice((prev) =>
+            prev.includes('429') ? prev : `速率保護排隊中（${secs}s）`
+          );
+        } else if (!isThrottled) {
+          setRateLimitNotice((prev) =>
+            prev.startsWith('速率保護排隊中') ? '' : prev
+          );
+        }
+      };
+
+      if (tier === 'paid') {
+        return new ParallelTranslationQueue(3, {
+          minIntervalMs: 150,
+          maxRequestsPerMinute: 120,
+          label,
+          onPacingStateChange,
+        });
+      }
+
+      return new ParallelTranslationQueue(1, {
         minIntervalMs: 4200,
-        maxRequestsPerMinute: 12,
+        maxRequestsPerMinute: 14,
         label,
-        onPacingStateChange: ({ isThrottled, waitMs }) => {
-          if (isThrottled && waitMs >= 1000) {
-            const secs = Math.max(1, Math.ceil(waitMs / 1000));
-            setRateLimitNotice((prev) =>
-              prev.includes('429') ? prev : `速率保護排隊中（${secs}s）`
-            );
-          } else if (!isThrottled) {
-            setRateLimitNotice((prev) =>
-              prev.startsWith('速率保護排隊中') ? '' : prev
-            );
-          }
+        adaptivePacing: {
+          burstRequests: 4,
+          burstIntervalMs: 350,
+          highWaterRpm: 8,
+          mediumIntervalMs: 1400,
+          steadyIntervalMs: 4200,
+          penaltyDurationMs: 120_000,
         },
-      }),
+        onPacingStateChange,
+      });
+    },
     []
   );
   const translationQueueRef = useRef<ParallelTranslationQueue | null>(null);
   const ecoQueueRef = useRef<ParallelTranslationQueue | null>(null);
+  const currentQueueTierRef = useRef<ApiRateTier>(settings.apiRateTier ?? 'auto');
   useEffect(() => {
+    const targetTier: ApiRateTier = settings.apiRateTier ?? 'auto';
     if (!translationQueueRef.current) {
-      translationQueueRef.current = createRateLimitedQueue('translation');
+      translationQueueRef.current = createRateLimitedQueue('translation', targetTier);
+      currentQueueTierRef.current = targetTier;
     }
     if (!ecoQueueRef.current) {
-      ecoQueueRef.current = createRateLimitedQueue('eco');
+      ecoQueueRef.current = createRateLimitedQueue('eco', targetTier);
+      currentQueueTierRef.current = targetTier;
     }
-  }, [createRateLimitedQueue]);
+    if (
+      phaseRef.current === 'IDLE' &&
+      currentQueueTierRef.current !== targetTier
+    ) {
+      translationQueueRef.current?.clear();
+      ecoQueueRef.current?.clear();
+      translationQueueRef.current = createRateLimitedQueue('translation', targetTier);
+      ecoQueueRef.current = createRateLimitedQueue('eco', targetTier);
+      currentQueueTierRef.current = targetTier;
+    }
+  }, [createRateLimitedQueue, settings.apiRateTier]);
   const qaAbortRef = useRef<AbortController | null>(null);
   const summaryAbortRef = useRef<AbortController | null>(null);
   const autoPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -377,10 +429,12 @@ export const App: React.FC = () => {
       summaryAbortRef.current.abort();
       summaryAbortRef.current = null;
     }
+    const tier: ApiRateTier = settingsRef.current.apiRateTier ?? 'auto';
     translationQueueRef.current?.clear();
     ecoQueueRef.current?.clear();
-    translationQueueRef.current = createRateLimitedQueue('translation');
-    ecoQueueRef.current = createRateLimitedQueue('eco');
+    translationQueueRef.current = createRateLimitedQueue('translation', tier);
+    ecoQueueRef.current = createRateLimitedQueue('eco', tier);
+    currentQueueTierRef.current = tier;
   }, [cancelAutoPersist, clearDemoTimers, createRateLimitedQueue]);
 
   useEffect(() => {
@@ -498,11 +552,18 @@ export const App: React.FC = () => {
           ? segmentsRef.current
               .slice(0, firstIdx)
               .filter((s) => !s.audioRetryPending)
-              .slice(-3)
+              .slice(-4)
           : segmentsRef.current
               .filter((s) => !batchIdSet.has(s.id) && !s.audioRetryPending)
-              .slice(-3);
+              .slice(-4);
       const recentContext = precedingSegments.map((s) => s.verbatimText);
+      const recentPairs: ContextPair[] = precedingSegments.map((s) => ({
+        verbatim: s.verbatimText,
+        translated:
+          s.translationStatus === 'done' && s.translatedText
+            ? s.translatedText
+            : undefined,
+      }));
 
       translationQueueRef.current?.enqueue(async () => {
         try {
@@ -517,6 +578,7 @@ export const App: React.FC = () => {
             targetLanguage: targetLang,
             customVocabulary: customVocab,
             recentContext,
+            recentPairs,
             onRetry: (info) => {
               if (sessionGenerationRef.current !== gen) return;
               if (info.isRateLimited) {
@@ -612,12 +674,14 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
+    const isPaid = settings.apiRateTier === 'paid';
     translationBatcherRef.current = new TranslationBatchScheduler({
-      debounceMs: 2500,
-      maxWaitMs: 6000,
-      minSentenceFlushChars: 100,
-      maxBatchChars: 220,
-      maxBatchSize: 3,
+      debounceMs: isPaid ? 600 : 1200,
+      maxWaitMs: isPaid ? 2500 : 4000,
+      minSentenceFlushChars: isPaid ? 24 : 45,
+      maxBatchChars: isPaid ? 320 : 360,
+      maxBatchSize: isPaid ? 4 : 5,
+      isQueueBusy: () => Boolean(translationQueueRef.current?.isBusyOrThrottled()),
       onDispatchBatch: (batch) => {
         dispatchTranslationBatch(batch);
       },
@@ -626,7 +690,7 @@ export const App: React.FC = () => {
       translationBatcherRef.current?.clear();
       translationBatcherRef.current = null;
     };
-  }, [dispatchTranslationBatch]);
+  }, [dispatchTranslationBatch, settings.apiRateTier]);
 
   const enqueueSegmentTranslation = useCallback(
     (seg: TranscriptSegment) => {
@@ -673,7 +737,15 @@ export const App: React.FC = () => {
           const immediatePrev = preceding.find(
             (s) => ecoMetaMapRef.current.get(s.id)?.seq === seq - 1
           );
-          const recentContext = preceding.slice(-3).map((s) => s.verbatimText);
+          const recentSlice = preceding.slice(-4);
+          const recentContext = recentSlice.map((s) => s.verbatimText);
+          const recentPairs: ContextPair[] = recentSlice.map((s) => ({
+            verbatim: s.verbatimText,
+            translated:
+              s.translationStatus === 'done' && s.translatedText
+                ? s.translatedText
+                : undefined,
+          }));
 
           const result = await transcribeAndTranslateWavEco({
             apiKey,
@@ -682,6 +754,7 @@ export const App: React.FC = () => {
             targetLanguage: targetLang,
             customVocabulary: customVocab,
             recentContext,
+            recentPairs,
             overlapFromPrevious: Boolean(hasOverlapWithPrevious && immediatePrev),
             onRetry: (info) => {
               if (sessionGenerationRef.current !== gen) return;
@@ -904,7 +977,9 @@ export const App: React.FC = () => {
     isAskingQuestionRef.current = false;
     setIsAskingQuestion(false);
     elapsedMsRef.current = 0;
+    lastRenderedSecRef.current = -1;
     setElapsedMs(0);
+    lastRenderedRmsRef.current = 0;
     setAudioRms(0);
     setIsWakeLockActive(false);
     setIsVadSpeaking(false);
@@ -937,7 +1012,9 @@ export const App: React.FC = () => {
     liveVadGateRef.current = null;
     ecoSegmenterRef.current = null;
     elapsedMsRef.current = 0;
+    lastRenderedSecRef.current = -1;
     setElapsedMs(0);
+    lastRenderedRmsRef.current = 0;
     setAudioRms(0);
     setIsWakeLockActive(false);
     setIsVadSpeaking(false);
@@ -988,10 +1065,16 @@ export const App: React.FC = () => {
     audioCaptureRef.current = audioCapture;
 
     if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    lastRenderedSecRef.current = -1;
+    lastRenderedRmsRef.current = 0;
     timerIntervalRef.current = setInterval(() => {
       const ms = Math.max(0, Date.now() - recordingStartAtRef.current);
       elapsedMsRef.current = ms;
-      setElapsedMs(ms);
+      const wholeSec = Math.floor(ms / 1000);
+      if (wholeSec !== lastRenderedSecRef.current) {
+        lastRenderedSecRef.current = wholeSec;
+        setElapsedMs(ms);
+      }
     }, 200);
 
     const handleAudioInterruption = (event: AudioInterruptionEvent) => {
@@ -1026,7 +1109,7 @@ export const App: React.FC = () => {
         await audioCapture.start(
           (chunk) => {
             if (sessionGenerationRef.current !== gen) return;
-            setAudioRms(chunk.rms);
+            updateAudioRmsThrottled(chunk.rms);
             const offsetMs = Math.max(0, Date.now() - recordingStartAtRef.current);
             ecoSegmenter.processChunk(chunk, offsetMs);
           },
@@ -1051,6 +1134,7 @@ export const App: React.FC = () => {
         }
         audioCaptureRef.current = null;
         ecoSegmenterRef.current = null;
+        lastRenderedRmsRef.current = 0;
         setAudioRms(0);
         phaseRef.current = 'IDLE';
         setPhase('IDLE');
@@ -1062,10 +1146,9 @@ export const App: React.FC = () => {
     }
 
     // Branch 2: Ultra-Fast Verbatim ("極速逐字") Mode — Gemini Transcribe Live 1 WebSocket + Optional Local VAD Gate
-    const customVocab = settingsRef.current.customVocabulary
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const customVocab = parseCustomVocabularyTerms(
+      settingsRef.current.customVocabulary
+    );
 
     const languageCodes = resolveBcp47LanguageCodes(
       sessionInputLanguageRef.current
@@ -1104,9 +1187,12 @@ export const App: React.FC = () => {
           interimTextRef.current = text;
           setInterimText(text);
         },
-        onFinalSegment: (verbatimText, languageCode) => {
+        onFinalSegment: (verbatimText, languageCode, utteranceStartAtMs) => {
           if (sessionGenerationRef.current !== gen) return;
-          const offsetMs = Math.max(0, Date.now() - recordingStartAtRef.current);
+          const offsetMs = Math.max(
+            0,
+            (utteranceStartAtMs ?? Date.now()) - recordingStartAtRef.current
+          );
           const newSegment: TranscriptSegment = {
             id: crypto.randomUUID(),
             timestampMs: offsetMs,
@@ -1147,7 +1233,7 @@ export const App: React.FC = () => {
         audioCapture.start(
           (chunk) => {
             if (sessionGenerationRef.current !== gen) return;
-            setAudioRms(chunk.rms);
+            updateAudioRmsThrottled(chunk.rms);
             ringBufferRef.current.push(chunk);
           },
           (locked) => {
@@ -1177,6 +1263,7 @@ export const App: React.FC = () => {
       transcriberRef.current = null;
       liveVadGateRef.current = null;
       ringBufferRef.current.clear();
+      lastRenderedRmsRef.current = 0;
       setAudioRms(0);
       phaseRef.current = 'IDLE';
       setPhase('IDLE');
@@ -1190,6 +1277,7 @@ export const App: React.FC = () => {
     resetSessionWorkspace,
     scheduleAutoPersist,
     showToast,
+    updateAudioRmsThrottled,
     updateSegments,
   ]);
 
@@ -1208,6 +1296,7 @@ export const App: React.FC = () => {
       setElapsedMs(finalDemoMs);
       interimTextRef.current = '';
       setInterimText('');
+      lastRenderedRmsRef.current = 0;
       setAudioRms(0);
       setIsVadSpeaking(false);
       setPendingEcoUtterances(0);
@@ -1275,6 +1364,7 @@ export const App: React.FC = () => {
 
     phaseRef.current = 'FINALIZING';
     setPhase('FINALIZING');
+    lastRenderedRmsRef.current = 0;
     setAudioRms(0);
     setIsVadSpeaking(false);
     isSummarizingRef.current = true;
@@ -1306,6 +1396,7 @@ export const App: React.FC = () => {
           capturedVadSavedPercent = ecoSegmenterRef.current.getSavedPercent();
           ecoSegmenterRef.current = null;
         }
+        ecoQueueRef.current?.expediteIfSafe();
         await ecoQueueRef.current?.waitForIdle(10_000);
         if (sessionGenerationRef.current !== gen) return;
         if ((ecoQueueRef.current?.pendingCount ?? 0) === 0) {
@@ -1397,6 +1488,7 @@ export const App: React.FC = () => {
 
         // Flush any debounced live segments into the sequential rate-limited queue
         translationBatcherRef.current?.flushNow('flush');
+        translationQueueRef.current?.expediteIfSafe();
       }
 
       if (sessionGenerationRef.current !== gen) return;
@@ -1455,6 +1547,7 @@ export const App: React.FC = () => {
           for (let i = 0; i < failedSegs.length; i += 3) {
             dispatchTranslationBatch(failedSegs.slice(i, i + 3), { force: true });
           }
+          translationQueueRef.current?.expediteIfSafe();
         }
       }
 
@@ -1467,6 +1560,7 @@ export const App: React.FC = () => {
           apiKey,
           segments: segmentsRef.current,
           targetLanguage: sessionTargetLanguageRef.current,
+          customVocabulary: settingsRef.current.customVocabulary,
           signal: summaryController.signal,
           onChunk: (partial) => {
             if (
@@ -1624,6 +1718,7 @@ export const App: React.FC = () => {
         apiKey,
         segments: segmentsRef.current,
         targetLanguage: sessionTargetLanguageRef.current,
+        customVocabulary: settingsRef.current.customVocabulary,
         signal: controller.signal,
         onChunk: (partial) => {
           if (
@@ -1684,11 +1779,17 @@ export const App: React.FC = () => {
     recordingStartAtRef.current = startedAt;
 
     if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    lastRenderedSecRef.current = -1;
+    lastRenderedRmsRef.current = 0;
     timerIntervalRef.current = setInterval(() => {
       const ms = Math.max(0, Date.now() - recordingStartAtRef.current);
       elapsedMsRef.current = ms;
-      setElapsedMs(ms);
-      setAudioRms(0.22 + Math.random() * 0.52);
+      const wholeSec = Math.floor(ms / 1000);
+      if (wholeSec !== lastRenderedSecRef.current) {
+        lastRenderedSecRef.current = wholeSec;
+        setElapsedMs(ms);
+      }
+      updateAudioRmsThrottled(0.22 + Math.random() * 0.52);
     }, 150);
 
     if (demoMode === 'eco') {
@@ -1812,7 +1913,7 @@ export const App: React.FC = () => {
     }, 3200);
 
     demoTimersRef.current.push(t1, t2, t3, t4);
-  }, [resetSessionWorkspace]);
+  }, [resetSessionWorkspace, updateAudioRmsThrottled]);
 
   const handleRetryTranslation = useCallback(
     (segmentId: string) => {
@@ -1873,7 +1974,15 @@ export const App: React.FC = () => {
             const immediatePrev = preceding.find(
               (s) => ecoMetaMapRef.current.get(s.id)?.seq === failedEco.seq - 1
             );
-            const recentContext = preceding.slice(-3).map((s) => s.verbatimText);
+            const recentSlice = preceding.slice(-4);
+            const recentContext = recentSlice.map((s) => s.verbatimText);
+            const recentPairs: ContextPair[] = recentSlice.map((s) => ({
+              verbatim: s.verbatimText,
+              translated:
+                s.translationStatus === 'done' && s.translatedText
+                  ? s.translatedText
+                  : undefined,
+            }));
 
             const result = await transcribeAndTranslateWavEco({
               apiKey,
@@ -1882,6 +1991,7 @@ export const App: React.FC = () => {
               targetLanguage: targetLang,
               customVocabulary: customVocab,
               recentContext,
+              recentPairs,
               overlapFromPrevious: Boolean(
                 failedEco.hasOverlapWithPrevious && immediatePrev
               ),
@@ -2127,6 +2237,7 @@ export const App: React.FC = () => {
           chatHistory: baseHistory,
           question,
           targetLanguage: sessionTargetLanguageRef.current,
+          customVocabulary: settingsRef.current.customVocabulary,
           signal: controller.signal,
           onChunk: (partial) => {
             if (
@@ -2260,7 +2371,10 @@ export const App: React.FC = () => {
       isAskingQuestionRef.current = false;
       setIsAskingQuestion(false);
       elapsedMsRef.current = rec.durationMs;
+      lastRenderedSecRef.current = Math.floor(rec.durationMs / 1000);
       setElapsedMs(rec.durationMs);
+      lastRenderedRmsRef.current = 0;
+      setAudioRms(0);
       latencyMetricsRef.current = rec.latencyMetrics;
       setLatencyMetrics(rec.latencyMetrics);
       setPendingEcoUtterances(0);
@@ -2272,6 +2386,151 @@ export const App: React.FC = () => {
       setActiveTab(rec.summaryMarkdown ? 'summary' : 'transcript');
     },
     [abortActiveAsyncWork]
+  );
+
+  const handleCopyTranscript = useCallback(async () => {
+    const text = segmentsRef.current
+      .map(
+        (s) =>
+          `[${s.formattedTime}] ${s.verbatimText}${
+            s.translatedText ? `\n${s.translatedText}` : ''
+          }`
+      )
+      .join('\n\n');
+    const copied = await copyTextToClipboard(text);
+    showToast(copied ? '已複製雙語逐字稿' : '複製失敗，請手動選取文字複製');
+  }, [showToast]);
+
+  const handleCopySummary = useCallback(async () => {
+    const copied = await copyTextToClipboard(summaryMarkdownRef.current);
+    showToast(copied ? '已複製重點總結' : '複製失敗，請手動選取文字複製');
+  }, [showToast]);
+
+  const handleChangeInputLanguage = useCallback(
+    (nextMode: InputLanguageMode) => {
+      const updated: AppSettings = {
+        ...settingsRef.current,
+        inputLanguage: nextMode,
+      };
+      settingsRef.current = updated;
+      setSettings(updated);
+      saveAppSettings(updated);
+      if (
+        phaseRef.current === 'IDLE' &&
+        segmentsRef.current.length === 0 &&
+        !summaryMarkdownRef.current
+      ) {
+        sessionInputLanguageRef.current = nextMode;
+        setSessionInputLanguage(nextMode);
+      }
+    },
+    []
+  );
+
+  const handleChangeTranscriptionMode = useCallback(
+    (nextMode: TranscriptionMode) => {
+      const updated: AppSettings = {
+        ...settingsRef.current,
+        transcriptionMode: nextMode,
+      };
+      settingsRef.current = updated;
+      setSettings(updated);
+      saveAppSettings(updated);
+      if (
+        phaseRef.current === 'IDLE' &&
+        segmentsRef.current.length === 0 &&
+        !summaryMarkdownRef.current
+      ) {
+        sessionModeRef.current = nextMode;
+        setSessionMode(nextMode);
+      }
+      showToast(
+        nextMode === 'eco'
+          ? '已切換至「超省額度模式」（省 ~80% Token）'
+          : '已切換至「極速逐字模式」'
+      );
+    },
+    [showToast]
+  );
+
+  const handleToggleVadEnabled = useCallback(() => {
+    const nextVad = !settingsRef.current.vadEnabled;
+    const updated: AppSettings = {
+      ...settingsRef.current,
+      vadEnabled: nextVad,
+    };
+    settingsRef.current = updated;
+    setSettings(updated);
+    saveAppSettings(updated);
+    showToast(
+      nextVad ? '已開啟本地 VAD 靜音自動省流' : '已關閉 VAD（持續傳送完整音訊）'
+    );
+  }, [showToast]);
+
+  const handleShareReport = useCallback(async () => {
+    const outcome = await shareOrCopyReport(buildActiveRecordObject());
+    if (outcome === 'copied') {
+      showToast('已複製完整 Markdown 報告至剪貼簿');
+    } else if (outcome === 'failed') {
+      showToast('分享或複製失敗，請改用下載 Markdown');
+    }
+  }, [buildActiveRecordObject, showToast]);
+
+  const handleDownloadMarkdown = useCallback(() => {
+    downloadMarkdownFile(buildActiveRecordObject());
+    showToast('已下載 Markdown 紀錄檔');
+  }, [buildActiveRecordObject, showToast]);
+
+  const handleCloseHistory = useCallback(() => {
+    setIsHistoryOpen(false);
+  }, []);
+
+  const handleDeleteHistoryRecord = useCallback(
+    async (id: string) => {
+      await deleteSessionRecord(id);
+      await refreshHistory();
+      if (
+        id === sessionIdRef.current &&
+        (segmentsRef.current.length > 0 || Boolean(summaryMarkdownRef.current))
+      ) {
+        resetSessionWorkspace();
+      }
+    },
+    [refreshHistory, resetSessionWorkspace]
+  );
+
+  const handleClearAllHistory = useCallback(async () => {
+    await clearAllSessionRecords();
+    await refreshHistory();
+    resetSessionWorkspace();
+    showToast('已清空本機歷史紀錄');
+  }, [refreshHistory, resetSessionWorkspace, showToast]);
+
+  const handleCloseSettings = useCallback(() => {
+    setIsSettingsOpen(false);
+  }, []);
+
+  const handleSaveSettings = useCallback(
+    (next: AppSettings) => {
+      settingsRef.current = next;
+      setSettings(next);
+      saveAppSettings(next);
+      if (
+        phaseRef.current === 'IDLE' &&
+        segmentsRef.current.length === 0 &&
+        !summaryMarkdownRef.current
+      ) {
+        sessionModeRef.current = next.transcriptionMode;
+        setSessionMode(next.transcriptionMode);
+        sessionInputLanguageRef.current = next.inputLanguage;
+        setSessionInputLanguage(next.inputLanguage);
+        sessionTargetLanguageRef.current = next.targetLanguage;
+        setSessionTargetLanguage(next.targetLanguage);
+      }
+      setErrorBanner('');
+      showToast('設定已儲存於本機');
+    },
+    [showToast]
   );
 
   const renderLiveTelemetryChip = () => {
@@ -2537,18 +2796,7 @@ export const App: React.FC = () => {
             onChangeViewMode={setViewMode}
             onRetryTranslation={handleRetryTranslation}
             onRetryAllFailed={handleRetryAllFailedTranslations}
-            onCopyTranscript={async () => {
-              const text = segments
-                .map(
-                  (s) =>
-                    `[${s.formattedTime}] ${s.verbatimText}${
-                      s.translatedText ? `\n${s.translatedText}` : ''
-                    }`
-                )
-                .join('\n\n');
-              const copied = await copyTextToClipboard(text);
-              showToast(copied ? '已複製雙語逐字稿' : '複製失敗，請手動選取文字複製');
-            }}
+            onCopyTranscript={handleCopyTranscript}
           />
         ) : (
           <SummaryAndChatPanel
@@ -2558,10 +2806,7 @@ export const App: React.FC = () => {
               segments.length > 0 && phase === 'COMPLETED' && !isDemoSession
             }
             onRegenerateSummary={handleRegenerateSummary}
-            onCopySummary={async () => {
-              const copied = await copyTextToClipboard(summaryMarkdown);
-              showToast(copied ? '已複製重點總結' : '複製失敗，請手動選取文字複製');
-            }}
+            onCopySummary={handleCopySummary}
             chatMessages={chatMessages}
             isAskingQuestion={isAskingQuestion}
             onAskQuestion={handleAskQuestion}
@@ -2580,79 +2825,23 @@ export const App: React.FC = () => {
         vadEnabled={settings.vadEnabled}
         isVadSpeaking={isVadSpeaking}
         vadSavedPercent={vadSavedPercent}
-        onChangeInputLanguage={(nextMode: InputLanguageMode) => {
-          const updated: AppSettings = { ...settings, inputLanguage: nextMode };
-          settingsRef.current = updated;
-          setSettings(updated);
-          saveAppSettings(updated);
-          if (phase === 'IDLE' && !hasContent) {
-            sessionInputLanguageRef.current = nextMode;
-            setSessionInputLanguage(nextMode);
-          }
-        }}
-        onChangeTranscriptionMode={(nextMode: TranscriptionMode) => {
-          const updated: AppSettings = { ...settings, transcriptionMode: nextMode };
-          settingsRef.current = updated;
-          setSettings(updated);
-          saveAppSettings(updated);
-          if (phase === 'IDLE' && !hasContent) {
-            sessionModeRef.current = nextMode;
-            setSessionMode(nextMode);
-          }
-          showToast(
-            nextMode === 'eco'
-              ? '已切換至「超省額度模式」（省 ~80% Token）'
-              : '已切換至「極速逐字模式」'
-          );
-        }}
-        onToggleVadEnabled={() => {
-          const nextVad = !settings.vadEnabled;
-          const updated: AppSettings = { ...settings, vadEnabled: nextVad };
-          settingsRef.current = updated;
-          setSettings(updated);
-          saveAppSettings(updated);
-          showToast(
-            nextVad ? '已開啟本地 VAD 靜音自動省流' : '已關閉 VAD（持續傳送完整音訊）'
-          );
-        }}
+        onChangeInputLanguage={handleChangeInputLanguage}
+        onChangeTranscriptionMode={handleChangeTranscriptionMode}
+        onToggleVadEnabled={handleToggleVadEnabled}
         onStartRecording={handleStartRecording}
         onCancelConnecting={handleCancelConnecting}
         onStopRecording={handleStopRecording}
         onNewSession={resetSessionWorkspace}
-        onShareReport={async () => {
-          const outcome = await shareOrCopyReport(buildActiveRecordObject());
-          if (outcome === 'copied') {
-            showToast('已複製完整 Markdown 報告至剪貼簿');
-          } else if (outcome === 'failed') {
-            showToast('分享或複製失敗，請改用下載 Markdown');
-          }
-        }}
-        onDownloadMarkdown={() => {
-          downloadMarkdownFile(buildActiveRecordObject());
-          showToast('已下載 Markdown 紀錄檔');
-        }}
+        onShareReport={handleShareReport}
+        onDownloadMarkdown={handleDownloadMarkdown}
       />
 
       {isSettingsOpen && (
         <SettingsModal
           isOpen={isSettingsOpen}
           settings={settings}
-          onSave={(next) => {
-            settingsRef.current = next;
-            setSettings(next);
-            saveAppSettings(next);
-            if (phase === 'IDLE' && !hasContent) {
-              sessionModeRef.current = next.transcriptionMode;
-              setSessionMode(next.transcriptionMode);
-              sessionInputLanguageRef.current = next.inputLanguage;
-              setSessionInputLanguage(next.inputLanguage);
-              sessionTargetLanguageRef.current = next.targetLanguage;
-              setSessionTargetLanguage(next.targetLanguage);
-            }
-            setErrorBanner('');
-            showToast('設定已儲存於本機');
-          }}
-          onClose={() => setIsSettingsOpen(false)}
+          onSave={handleSaveSettings}
+          onClose={handleCloseSettings}
         />
       )}
 
@@ -2681,21 +2870,10 @@ export const App: React.FC = () => {
         isOpen={isHistoryOpen}
         records={historyRecords}
         activeRecordId={hasContent ? sessionId : null}
-        onClose={() => setIsHistoryOpen(false)}
+        onClose={handleCloseHistory}
         onSelectRecord={handleSelectHistoryRecord}
-        onDeleteRecord={async (id) => {
-          await deleteSessionRecord(id);
-          await refreshHistory();
-          if (id === sessionId && hasContent) {
-            resetSessionWorkspace();
-          }
-        }}
-        onClearAll={async () => {
-          await clearAllSessionRecords();
-          await refreshHistory();
-          resetSessionWorkspace();
-          showToast('已清空本機歷史紀錄');
-        }}
+        onDeleteRecord={handleDeleteHistoryRecord}
+        onClearAll={handleClearAllHistory}
       />
     </div>
   );
