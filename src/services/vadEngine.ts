@@ -1,4 +1,5 @@
 import { encodePcmChunksToWavBase64 } from './audioCapture';
+import { logVadChunk } from './debugLogger';
 
 export interface VadStats {
   totalChunks: number;
@@ -45,7 +46,7 @@ class AdaptiveThresholdTracker {
 export interface LiveVadStreamGateOptions {
   /** Number of 100ms chunks buffered prior to speech onset (default: 6 = 600ms) */
   preRollChunks?: number;
-  /** Number of consecutive 100ms silent chunks before pausing stream (default: 7 = 700ms) */
+  /** Number of consecutive 100ms silent chunks before pausing stream (default: 14 = 1400ms) */
   hangoverChunks?: number;
   /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
   minOnsetRms?: number;
@@ -58,7 +59,7 @@ export interface LiveVadStreamGateOptions {
  * Client-side adaptive VAD gate for Gemini Transcribe Live 1 mode.
  * Preserves 100% character-by-character live streaming during speech (with 600ms pre-roll
  * so opening consonants are never clipped) while dropping silent intervals and proactively
- * flushing server VAD on 700ms pauses.
+ * flushing server VAD on 1400ms natural pauses.
  */
 export class LiveVadStreamGate {
   private readonly preRollMax: number;
@@ -77,7 +78,7 @@ export class LiveVadStreamGate {
 
   constructor(options: LiveVadStreamGateOptions) {
     this.preRollMax = options.preRollChunks ?? 6;
-    this.hangoverMax = options.hangoverChunks ?? 7;
+    this.hangoverMax = options.hangoverChunks ?? 14;
     this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
     this.onForwardChunk = options.onForwardChunk;
     this.onSilencePause = options.onSilencePause;
@@ -113,6 +114,11 @@ export class LiveVadStreamGate {
           this.preRollBuffer =
             seedCount > 0 ? this.recentHangoverBuffer.slice(-seedCount) : [];
           this.recentHangoverBuffer = [];
+          logVadChunk({
+            mode: 'live',
+            reason: 'silence-pause',
+            durationMs: this.hangoverMax * 100,
+          });
           this.onSilencePause();
           this.onGateStateChange?.(false, this.getSavedPercent());
         }
@@ -188,15 +194,15 @@ export interface EcoUtteranceAudio {
 export interface EcoVadSegmenterOptions {
   /** Pre-roll chunks kept before speech onset (default: 6 = 600ms) */
   preRollChunks?: number;
-  /** Consecutive silent chunks to cut a finished sentence (default: 8 = 800ms) */
+  /** Consecutive silent chunks to cut a finished sentence (default: 15 = 1500ms) */
   pauseCutChunks?: number;
-  /** Trailing silent/quiet chunks retained at end of cut utterance (default: 3 = 300ms) */
+  /** Trailing silent/quiet chunks retained at end of cut utterance (default: 4 = 400ms) */
   trailingPadChunks?: number;
-  /** Soft max chunks to cut at a micro-breath pause (default: 65 = 6.5s) */
+  /** Soft max chunks to cut at a micro-breath pause (default: 140 = 14.0s) */
   softMaxChunks?: number;
-  /** Hard max chunks for non-stop speech without breath pauses (default: 95 = 9.5s) */
+  /** Hard max chunks for non-stop speech without breath pauses (default: 200 = 20.0s) */
   hardMaxChunks?: number;
-  /** Minimum active voice chunks required to emit an utterance (default: 2 = 200ms, filters isolated clicks) */
+  /** Minimum active voice chunks required to emit an utterance (default: 3 = 300ms, filters isolated clicks) */
   minSpeechActiveChunks?: number;
   /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
   minOnsetRms?: number;
@@ -211,8 +217,8 @@ interface BufferedPcmFrame {
 
 /**
  * Local VAD sentence segmenter for Quota-Saver ("超省額度") mode.
- * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (800ms) or 6.5-9.5s breath/valley boundaries
- * while discarding silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate reliably in a single call.
+ * Slices spoken audio into clean 16kHz mono WAV utterances at natural pauses (1500ms) or 14-20s breath/valley boundaries
+ * while discarding silent gaps so Gemini 3.5 Flash-Lite can transcribe + translate reliably in fewer calls.
  */
 export class EcoVadSegmenter {
   private readonly preRollMax: number;
@@ -239,11 +245,11 @@ export class EcoVadSegmenter {
 
   constructor(options: EcoVadSegmenterOptions) {
     this.preRollMax = options.preRollChunks ?? 6;
-    this.pauseCutMax = options.pauseCutChunks ?? 8;
-    this.trailingPadMax = options.trailingPadChunks ?? 3;
-    this.softMaxChunks = options.softMaxChunks ?? 65;
-    this.hardMaxChunks = options.hardMaxChunks ?? 95;
-    this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 2;
+    this.pauseCutMax = options.pauseCutChunks ?? 15;
+    this.trailingPadMax = options.trailingPadChunks ?? 4;
+    this.softMaxChunks = options.softMaxChunks ?? 140;
+    this.hardMaxChunks = options.hardMaxChunks ?? 200;
+    this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 3;
     this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
     this.onUtteranceWav = options.onUtteranceWav;
     this.onActivityChange = options.onActivityChange;
@@ -297,7 +303,7 @@ export class EcoVadSegmenter {
       this.trailingSilenceChunks++;
     }
 
-    // 1. Natural sentence pause (800ms silence default, retaining 300ms trailing pad and seeding pre-roll)
+    // 1. Natural sentence pause (1500ms silence default, retaining 400ms trailing pad and seeding pre-roll)
     if (this.trailingSilenceChunks >= this.pauseCutMax) {
       const effectiveTrailingPad = Math.min(
         this.trailingPadMax,
@@ -319,7 +325,8 @@ export class EcoVadSegmenter {
           trimmed,
           this.utteranceStartOffsetMs,
           this.currentUtteranceHasOverlap,
-          this.currentOverlapCount
+          this.currentOverlapCount,
+          'pause-cut'
         );
       }
 
@@ -348,7 +355,7 @@ export class EcoVadSegmenter {
       return;
     }
 
-    // 2. Soft breath cut on long continuous speech (>= 6.5s with 200-300ms micro-pause):
+    // 2. Soft breath cut on long continuous speech (>= 14.0s default with 200-300ms micro-pause):
     // Stay in speaking state carrying breath frames so soft continuation words are never dropped.
     const midpoint = Math.min(
       this.softMaxChunks + 15,
@@ -364,7 +371,8 @@ export class EcoVadSegmenter {
           this.utteranceFrames,
           this.utteranceStartOffsetMs,
           this.currentUtteranceHasOverlap,
-          this.currentOverlapCount
+          this.currentOverlapCount,
+          'soft-breath'
         );
       }
       const carryCount = Math.min(3, this.trailingSilenceChunks);
@@ -381,7 +389,7 @@ export class EcoVadSegmenter {
       return;
     }
 
-    // 3. Hard ceiling for rapid non-stop speech (>= 9.5s with zero pause): split at lowest-energy valley with overlap
+    // 3. Hard ceiling for rapid non-stop speech (>= 20.0s default with zero pause): split at lowest-energy valley with overlap
     if (this.utteranceFrames.length >= this.hardMaxChunks) {
       const len = this.utteranceFrames.length;
       const searchWindow = Math.min(25, Math.floor(len * 0.25));
@@ -415,7 +423,8 @@ export class EcoVadSegmenter {
           toEmit,
           this.utteranceStartOffsetMs,
           this.currentUtteranceHasOverlap,
-          this.currentOverlapCount
+          this.currentOverlapCount,
+          'hard-cap'
         );
       }
 
@@ -465,7 +474,8 @@ export class EcoVadSegmenter {
           trimmed,
           this.utteranceStartOffsetMs,
           this.currentUtteranceHasOverlap,
-          this.currentOverlapCount
+          this.currentOverlapCount,
+          'flush-remaining'
         );
       }
     } else if (!this.isSpeaking && this.preRollFrames.length > 0) {
@@ -480,7 +490,7 @@ export class EcoVadSegmenter {
           0,
           this.lastElapsedOffsetMs - this.preRollFrames.length * 100
         );
-        this.emitSegment(this.preRollFrames, startOffset, false, 0);
+        this.emitSegment(this.preRollFrames, startOffset, false, 0, 'flush-preroll');
       }
     }
 
@@ -498,17 +508,26 @@ export class EcoVadSegmenter {
     frames: BufferedPcmFrame[],
     startOffsetMs: number,
     hasOverlapWithPrevious: boolean,
-    overlapCount: number
+    overlapCount: number,
+    reason: string
   ): void {
     this.emittedChunks += Math.max(0, frames.length - overlapCount);
     const wavBase64 = encodePcmChunksToWavBase64(
       frames.map((f) => f.pcm16),
       16000
     );
+    const durationMs = frames.length * 100;
+    logVadChunk({
+      mode: 'eco',
+      reason,
+      durationMs,
+      wavBytes: Math.floor((wavBase64.length * 3) / 4),
+      overlap: hasOverlapWithPrevious,
+    });
     this.onUtteranceWav({
       wavBase64,
       startOffsetMs,
-      durationMs: frames.length * 100,
+      durationMs,
       ...(hasOverlapWithPrevious ? { hasOverlapWithPrevious: true } : {}),
     });
   }

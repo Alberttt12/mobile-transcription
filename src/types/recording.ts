@@ -9,7 +9,7 @@ export type TranscriptViewMode = 'bilingual' | 'translation' | 'verbatim';
 
 export type TargetLanguage = '繁體中文' | 'English' | '日本語' | '한국어';
 
-export type InputLanguageMode = 'en-US' | 'de-DE' | 'en-de' | 'auto';
+export type InputLanguageMode = 'en-US' | 'de-DE' | 'fr-FR' | 'en-de' | 'auto';
 
 export type TranscriptionMode = 'live' | 'eco';
 
@@ -19,8 +19,9 @@ export interface TranscriptSegment {
   formattedTime: string; // [MM:SS]
   verbatimText: string;
   translatedText: string;
-  translationStatus: 'pending' | 'done' | 'error';
+  translationStatus: 'pending' | 'retrying' | 'done' | 'error';
   translationError?: string;
+  retryInfo?: string;
   detectedLanguage?: string;
   audioRetryPending?: boolean;
 }
@@ -67,6 +68,8 @@ export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {
       return ['en-US'];
     case 'de-DE':
       return ['de-DE'];
+    case 'fr-FR':
+      return ['fr-FR'];
     case 'en-de':
       return ['en-US', 'de-DE'];
     case 'auto':
@@ -81,6 +84,8 @@ export function getInputLanguageLabel(mode: InputLanguageMode): string {
       return '英文 (EN)';
     case 'de-DE':
       return '德文 (DE)';
+    case 'fr-FR':
+      return '法文 (FR)';
     case 'en-de':
       return '英＋德';
     case 'auto':

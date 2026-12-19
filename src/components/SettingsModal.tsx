@@ -262,11 +262,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             <option value="en-US">英文 English（en-US・鎖定英文模型偏置）</option>
             <option value="de-DE">德文 Deutsch（de-DE・鎖定德文模型偏置）</option>
+            <option value="fr-FR">法文 Français（fr-FR・鎖定法文模型偏置）</option>
             <option value="en-de">英德雙語穿插（en-US + de-DE）</option>
             <option value="auto">自動偵測多國語言（Auto-detect）</option>
           </select>
           <p className="field-hint">
-            亦可直接於主畫面錄音鍵上方一鍵切換「英文 EN / 德文 DE」。指定語言可大幅減少雜音環境下的誤判。
+            亦可直接於主畫面錄音鍵上方一鍵切換「英文 EN / 德文 DE / 法文 FR」。指定語言可大幅減少雜音環境下的誤判。
           </p>
         </div>
 

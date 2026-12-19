@@ -45,8 +45,9 @@ export function normalizeLoadedSegments(
 ): TranscriptSegment[] {
   return segments.map((seg) =>
     seg.translationStatus === 'pending' ||
+    seg.translationStatus === 'retrying' ||
     (seg.translationStatus === 'done' && !seg.translatedText.trim())
-      ? { ...seg, translationStatus: 'error' }
+      ? { ...seg, translationStatus: 'error', retryInfo: undefined }
       : seg
   );
 }
@@ -91,6 +92,7 @@ export function loadAppSettings(): AppSettings {
     const validInputLang =
       parsed.inputLanguage === 'en-US' ||
       parsed.inputLanguage === 'de-DE' ||
+      parsed.inputLanguage === 'fr-FR' ||
       parsed.inputLanguage === 'en-de' ||
       parsed.inputLanguage === 'auto'
         ? parsed.inputLanguage

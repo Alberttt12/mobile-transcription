@@ -48,6 +48,7 @@ interface RecorderDockProps {
 const INPUT_LANG_OPTIONS: Array<{ id: InputLanguageMode; label: string }> = [
   { id: 'en-US', label: '英文 EN' },
   { id: 'de-DE', label: '德文 DE' },
+  { id: 'fr-FR', label: '法文 FR' },
   { id: 'en-de', label: '英+德' },
   { id: 'auto', label: '自動' },
 ];

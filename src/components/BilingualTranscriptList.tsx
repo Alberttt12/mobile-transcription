@@ -249,6 +249,16 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = (
                   >
                     {seg.translationStatus === 'done' && seg.translatedText ? (
                       seg.translatedText
+                    ) : seg.translationStatus === 'retrying' ? (
+                      <span
+                        className="translation-pending"
+                        style={{ color: 'var(--signal-amber)', flexWrap: 'wrap' }}
+                      >
+                        <RefreshCw size={12} />
+                        <span>
+                          {seg.retryInfo || 'API 速率保護，自動排程重試中⋯'}
+                        </span>
+                      </span>
                     ) : seg.translationStatus === 'error' ||
                       (seg.translationStatus === 'done' && !seg.translatedText) ? (
                       <span className="translation-pending" style={{ flexWrap: 'wrap' }}>

@@ -19,6 +19,11 @@ import type {
 } from '../types/recording';
 import { resolveBcp47LanguageCodes } from '../types/recording';
 import type { ApiTokenUsageDelta, TrackedModelId } from '../types/usage';
+import {
+  logApiResponse,
+  logRetryEvent,
+  recordApiRequestTimestamp,
+} from './debugLogger';
 import { extractGenerateContentUsage, usageMonitor } from './usageMonitor';
 
 export { BATCH_TRANSCRIBE_MODEL, FAST_TEXT_MODEL, SUMMARY_AND_QA_MODEL };
@@ -185,6 +190,104 @@ async function withTimeout<T>(
 type GenerateContentReq = Parameters<GoogleGenAI['models']['generateContent']>[0];
 type GenerateContentRes = Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
 
+export interface RetryEventInfo {
+  attempt: number;
+  maxAttempts: number;
+  waitMs: number;
+  statusCode?: number;
+  isRateLimited: boolean;
+  model: TrackedModelId;
+  reason: string;
+}
+
+export function extractHttpStatus(err: unknown): number | undefined {
+  const e = err as {
+    status?: unknown;
+    code?: unknown;
+    error?: { code?: unknown };
+  };
+  const rawCode = e?.status ?? e?.code ?? e?.error?.code;
+  const code =
+    rawCode !== undefined && rawCode !== null && rawCode !== ''
+      ? Number(rawCode)
+      : NaN;
+  if (Number.isFinite(code) && code >= 100 && code <= 599) {
+    return code;
+  }
+  const msg =
+    typeof (err as { message?: unknown })?.message === 'string'
+      ? (err as { message: string }).message
+      : typeof err === 'string'
+      ? err
+      : '';
+  const match = msg.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : undefined;
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  if (status === 429) return true;
+  const e = err as {
+    message?: unknown;
+    error?: { status?: unknown; message?: unknown };
+  };
+  const msg =
+    [
+      e?.message,
+      e?.error?.message,
+      e?.error?.status,
+      typeof err === 'string' ? err : '',
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .join(' ') || String(err ?? '');
+  return /\b429\b|RESOURCE_EXHAUSTED|rate limit|too many requests/i.test(msg);
+}
+
+export function extractRetryAfterMs(err: unknown): number | undefined {
+  const e = err as {
+    retryAfterMs?: unknown;
+    headers?: { get?: (name: string) => string | null } | Record<string, unknown>;
+    message?: unknown;
+    error?: { message?: unknown };
+  };
+  if (typeof e?.retryAfterMs === 'number' && Number.isFinite(e.retryAfterMs)) {
+    return Math.min(30_000, Math.max(500, Math.round(e.retryAfterMs)));
+  }
+
+  let headerVal: string | null | undefined;
+  if (e?.headers && typeof e.headers === 'object') {
+    if (typeof (e.headers as { get?: unknown }).get === 'function') {
+      headerVal = (e.headers as { get: (name: string) => string | null }).get(
+        'retry-after'
+      );
+    } else {
+      const rec = e.headers as Record<string, unknown>;
+      const raw = rec['retry-after'] ?? rec['Retry-After'];
+      if (typeof raw === 'string' || typeof raw === 'number') {
+        headerVal = String(raw);
+      }
+    }
+  }
+  if (headerVal) {
+    const secs = Number(headerVal.trim());
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(30_000, Math.max(500, Math.round(secs * 1000)));
+    }
+  }
+
+  const msg = [e?.message, e?.error?.message]
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join(' ');
+  const secMatch = msg.match(/retry(?:\s+in|\s+after)?\s+(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?/i);
+  if (secMatch) {
+    const secs = Number(secMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(30_000, Math.max(500, Math.round(secs * 1000)));
+    }
+  }
+  return undefined;
+}
+
 async function generateContentWithRetry(params: {
   ai: GoogleGenAI;
   contents: GenerateContentReq['contents'];
@@ -192,6 +295,10 @@ async function generateContentWithRetry(params: {
   attempts: ReadonlyArray<{ model: TrackedModelId; thinkingLevel?: ThinkingLevel }>;
   timeoutMs: number;
   retryBaseDelayMs?: number;
+  hasExplicitRetryDelay?: boolean;
+  op?: string;
+  inputChars?: number;
+  onRetry?: (info: RetryEventInfo) => void;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
 }): Promise<{ response: GenerateContentRes; model: TrackedModelId }> {
   const {
@@ -200,7 +307,11 @@ async function generateContentWithRetry(params: {
     baseConfig,
     attempts,
     timeoutMs,
-    retryBaseDelayMs = 450,
+    retryBaseDelayMs = 1000,
+    hasExplicitRetryDelay = false,
+    op = 'generateContent',
+    inputChars,
+    onRetry,
     onUsage,
   } = params;
 
@@ -217,6 +328,8 @@ async function generateContentWithRetry(params: {
         ? { ...baseConfig }
         : undefined;
 
+    const rpm = recordApiRequestTimestamp();
+    const t0 = Date.now();
     try {
       const response = await withTimeout(
         ai.models.generateContent({
@@ -227,17 +340,78 @@ async function generateContentWithRetry(params: {
         timeoutMs,
         attempt.model
       );
+      logApiResponse({
+        model: attempt.model,
+        op,
+        status: 200,
+        rpm,
+        latencyMs: Date.now() - t0,
+        chars: inputChars,
+      });
       reportUsageMetadata(attempt.model, getRawUsageMetadata(response), onUsage);
       return { response, model: attempt.model };
     } catch (err) {
       lastErr = err;
+      const statusCode = extractHttpStatus(err);
+      const rateLimited = isRateLimitError(err);
+      logApiResponse({
+        model: attempt.model,
+        op,
+        status: statusCode ?? 'ERR',
+        rpm,
+        latencyMs: Date.now() - t0,
+        chars: inputChars,
+        rateLimited,
+      });
+
       if (!isTransientError(err) || i === attempts.length - 1) {
         throw err;
       }
-      const waitMs =
-        retryBaseDelayMs > 0
-          ? Math.round(retryBaseDelayMs * 2 ** Math.min(i, 3) + Math.random() * 120)
-          : 0;
+
+      let waitMs: number;
+      if (hasExplicitRetryDelay) {
+        waitMs =
+          retryBaseDelayMs > 0
+            ? Math.round(
+                retryBaseDelayMs * 2 ** Math.min(i, 3) +
+                  Math.random() * Math.min(120, retryBaseDelayMs * 10)
+              )
+            : 0;
+      } else if (rateLimited) {
+        const computed = Math.min(30_000, 3000 * 2 ** Math.min(i, 3));
+        const retryAfter = extractRetryAfterMs(err);
+        waitMs = Math.min(
+          30_000,
+          Math.max(computed, retryAfter ?? 0) + Math.round(Math.random() * 400)
+        );
+      } else {
+        waitMs = Math.min(
+          15_000,
+          1000 * 2 ** Math.min(i, 3) + Math.round(Math.random() * 250)
+        );
+      }
+
+      const reason = formatTranslationErrorHint(err);
+      logRetryEvent({
+        model: attempt.model,
+        op,
+        attempt: i + 1,
+        maxAttempts: attempts.length - 1,
+        waitMs,
+        status: statusCode,
+        isRateLimited: rateLimited,
+        reason,
+      });
+      onRetry?.({
+        attempt: i + 1,
+        maxAttempts: attempts.length - 1,
+        waitMs,
+        statusCode,
+        isRateLimited: rateLimited,
+        model: attempt.model,
+        reason,
+      });
+
       if (waitMs > 0) {
         await new Promise((r) => setTimeout(r, waitMs));
       }
@@ -252,6 +426,8 @@ function describeSourceLanguageHint(mode?: InputLanguageMode): string {
       return '英文 (English)';
     case 'de-DE':
       return '德文 (Deutsch)';
+    case 'fr-FR':
+      return '法文 (Français)';
     case 'en-de':
       return '英文與德文雙語 (English / Deutsch)';
     default:
@@ -339,6 +515,7 @@ export async function transcribeWavFallbackFast(params: {
   retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  onRetry?: (info: RetryEventInfo) => void;
   retryDelayMs?: number;
   timeoutMs?: number;
 }): Promise<string> {
@@ -350,10 +527,13 @@ export async function transcribeWavFallbackFast(params: {
     retryBaseDelayMs,
     clientFactory = createGeminiClient,
     onUsage,
+    onRetry,
     retryDelayMs,
     timeoutMs = 20_000,
   } = params;
-  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
+  const hasExplicitRetryDelay =
+    retryDelayMs !== undefined || retryBaseDelayMs !== undefined;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 1000;
   const ai = clientFactory(apiKey);
   const languageCodes = inputLanguage ? resolveBcp47LanguageCodes(inputLanguage) : [];
   const vocabTerms = parseCustomVocabularyTerms(customVocabulary);
@@ -375,6 +555,10 @@ export async function transcribeWavFallbackFast(params: {
     ],
     timeoutMs,
     retryBaseDelayMs: effectiveRetryDelayMs,
+    hasExplicitRetryDelay,
+    op: 'wavFallback',
+    inputChars: wavBase64.length,
+    onRetry,
     onUsage,
   });
 
@@ -567,7 +751,9 @@ export function needsTranslationRepair(
       return countMatches(translatedText, LATIN_REGEX) === 0;
     }
     if (
-      (inputLanguage === 'de-DE' || /[äöüßÄÖÜ]/.test(verbatimText)) &&
+      (inputLanguage === 'de-DE' ||
+        inputLanguage === 'fr-FR' ||
+        /[äöüßÄÖÜéèêëàâçùûüîïôœæÉÈÊËÀÂÇÙÛÜÎÏÔŒÆ]/.test(verbatimText)) &&
       wordCount >= 3 &&
       normalizeForCompare(translatedText) === normalizeForCompare(verbatimText)
     ) {
@@ -766,6 +952,7 @@ export async function transcribeAndTranslateWavEco(params: {
   retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  onRetry?: (info: RetryEventInfo) => void;
   retryDelayMs?: number;
   timeoutMs?: number;
 }): Promise<EcoUtteranceResult> {
@@ -780,10 +967,13 @@ export async function transcribeAndTranslateWavEco(params: {
     retryBaseDelayMs,
     clientFactory,
     onUsage,
+    onRetry,
     retryDelayMs,
     timeoutMs,
   } = params;
-  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
+  const hasExplicitRetryDelay =
+    retryDelayMs !== undefined || retryBaseDelayMs !== undefined;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 1000;
 
   const wavTimeoutMs = timeoutMs ?? 20_000;
   const ai = clientFactory ? clientFactory(apiKey) : createGeminiClient(apiKey);
@@ -860,6 +1050,10 @@ export async function transcribeAndTranslateWavEco(params: {
       ],
       timeoutMs: wavTimeoutMs,
       retryBaseDelayMs: effectiveRetryDelayMs,
+      hasExplicitRetryDelay,
+      op: 'ecoWav',
+      inputChars: wavBase64.length,
+      onRetry,
       onUsage,
     });
     parsed = parseEcoUtteranceJson(response.text ?? '');
@@ -874,7 +1068,8 @@ export async function transcribeAndTranslateWavEco(params: {
       customVocabulary,
       clientFactory,
       onUsage,
-      retryDelayMs: effectiveRetryDelayMs,
+      onRetry,
+      ...(hasExplicitRetryDelay ? { retryDelayMs: effectiveRetryDelayMs } : {}),
       timeoutMs: wavTimeoutMs,
     });
     if (!fallbackVerbatim) {
@@ -890,7 +1085,8 @@ export async function transcribeAndTranslateWavEco(params: {
         recentContext,
         clientFactory,
         onUsage,
-        retryDelayMs: effectiveRetryDelayMs,
+        onRetry,
+        ...(hasExplicitRetryDelay ? { retryDelayMs: effectiveRetryDelayMs } : {}),
         timeoutMs,
       });
       return {
@@ -929,6 +1125,7 @@ export async function transcribeAndTranslateWavEco(params: {
         retryBaseDelayMs,
         clientFactory,
         onUsage,
+        onRetry,
         retryDelayMs,
         timeoutMs,
       });
@@ -976,6 +1173,7 @@ export async function translateUtteranceFast(params: {
   retryBaseDelayMs?: number;
   clientFactory?: GenAIClientFactory;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
+  onRetry?: (info: RetryEventInfo) => void;
   retryDelayMs?: number;
   timeoutMs?: number;
 }): Promise<string> {
@@ -989,10 +1187,13 @@ export async function translateUtteranceFast(params: {
     retryBaseDelayMs,
     clientFactory = createGeminiClient,
     onUsage,
+    onRetry,
     retryDelayMs,
     timeoutMs = 12_000,
   } = params;
-  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 450;
+  const hasExplicitRetryDelay =
+    retryDelayMs !== undefined || retryBaseDelayMs !== undefined;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 1000;
 
   const trimmedSource = verbatimText.trim();
   if (!trimmedSource) {
@@ -1035,6 +1236,10 @@ export async function translateUtteranceFast(params: {
     ],
     timeoutMs,
     retryBaseDelayMs: effectiveRetryDelayMs,
+    hasExplicitRetryDelay,
+    op: 'translateSingle',
+    inputChars: trimmedSource.length,
+    onRetry,
     onUsage,
   });
 
@@ -1061,6 +1266,10 @@ export async function translateUtteranceFast(params: {
     ],
     timeoutMs,
     retryBaseDelayMs: effectiveRetryDelayMs,
+    hasExplicitRetryDelay,
+    op: 'translateRepair',
+    inputChars: trimmedSource.length,
+    onRetry,
     onUsage,
   });
 
@@ -1075,18 +1284,270 @@ export async function translateUtteranceFast(params: {
   throw new Error('無法產出有效譯文，請點擊重試');
 }
 
+function parseBatchTranslationsJson(rawText: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return result;
+  try {
+    const parsed = JSON.parse(cleaned) as {
+      translations?: Array<{ id?: unknown; translation?: unknown }>;
+    };
+    const entries = Array.isArray(parsed?.translations) ? parsed.translations : [];
+    for (const entry of entries) {
+      if (
+        typeof entry?.id === 'string' &&
+        entry.id.trim() &&
+        typeof entry?.translation === 'string' &&
+        entry.translation.trim()
+      ) {
+        result.set(entry.id.trim(), entry.translation.trim());
+      }
+    }
+  } catch {
+    // Missing entries fall back sequentially to translateUtteranceFast
+  }
+  return result;
+}
+
 /**
- * Concurrency-bounded background translation queue so utterances are translated in parallel
- * while the user is speaking, guaranteeing <1s tail translation when Stop is pressed even on 30-min meetings.
+ * Translates a coalesced batch of finalized segments in a single Gemini request to conserve
+ * Free Tier RPM quota, strictly keyed by segment `id`. Missing or echoed items fall back
+ * sequentially without dropping or overwriting sibling segments.
+ */
+export async function translateSegmentBatch(params: {
+  apiKey: string;
+  items: ReadonlyArray<{ id: string; verbatimText: string }>;
+  inputLanguage?: InputLanguageMode;
+  targetLanguage: TargetLanguage;
+  customVocabulary?: string;
+  recentContext: string[];
+  retryBaseDelayMs?: number;
+  retryDelayMs?: number;
+  timeoutMs?: number;
+  clientFactory?: GenAIClientFactory;
+  onUsage?: (delta: ApiTokenUsageDelta) => void;
+  onRetry?: (info: RetryEventInfo) => void;
+}): Promise<Map<string, { translatedText?: string; error?: string }>> {
+  const {
+    apiKey,
+    items,
+    inputLanguage,
+    targetLanguage,
+    customVocabulary,
+    recentContext,
+    retryBaseDelayMs,
+    retryDelayMs,
+    timeoutMs = 15_000,
+    clientFactory = createGeminiClient,
+    onUsage,
+    onRetry,
+  } = params;
+
+  const outcomes = new Map<string, { translatedText?: string; error?: string }>();
+  const lexicalItems: Array<{ id: string; verbatimText: string }> = [];
+
+  for (const item of items) {
+    const trimmed = item.verbatimText.trim();
+    if (!trimmed) continue;
+    if (!/[\p{L}]/u.test(trimmed)) {
+      outcomes.set(item.id, { translatedText: trimmed });
+      continue;
+    }
+    lexicalItems.push({ id: item.id, verbatimText: trimmed });
+  }
+
+  if (lexicalItems.length === 0) {
+    return outcomes;
+  }
+
+  if (lexicalItems.length === 1) {
+    const only = lexicalItems[0];
+    try {
+      const translatedText = await translateUtteranceFast({
+        apiKey,
+        verbatimText: only.verbatimText,
+        inputLanguage,
+        targetLanguage,
+        customVocabulary,
+        recentContext,
+        retryBaseDelayMs,
+        retryDelayMs,
+        timeoutMs,
+        clientFactory,
+        onUsage,
+        onRetry,
+      });
+      outcomes.set(only.id, { translatedText });
+    } catch (err) {
+      outcomes.set(only.id, { error: formatTranslationErrorHint(err) });
+    }
+    return outcomes;
+  }
+
+  const hasExplicitRetryDelay =
+    retryDelayMs !== undefined || retryBaseDelayMs !== undefined;
+  const effectiveRetryDelayMs = retryDelayMs ?? retryBaseDelayMs ?? 1000;
+  const totalChars = lexicalItems.reduce(
+    (sum, it) => sum + it.verbatimText.length,
+    0
+  );
+  const ai = clientFactory(apiKey);
+  const fastThinkingLevel = resolveFastThinkingLevel(FAST_TEXT_MODEL);
+  const sourceHint = describeSourceLanguageHint(inputLanguage);
+  const sourceClause = sourceHint ? `（來源語音主要為${sourceHint}）` : '';
+  const vocabHint = customVocabulary?.trim()
+    ? `專有名詞詞庫參考：${customVocabulary.trim()}\n\n`
+    : '';
+  const contextBlock =
+    recentContext.length > 0
+      ? `前文脈絡（僅供專有名詞與語意連貫參考，請勿重複翻譯前文）：\n${recentContext
+          .slice(-3)
+          .map((c, idx) => `${idx + 1}. ${c}`)
+          .join('\n')}\n\n`
+      : '';
+
+  const payloadJson = JSON.stringify(
+    lexicalItems.map((it) => ({ id: it.id, text: it.verbatimText }))
+  );
+
+  const instruction =
+    targetLanguage === '繁體中文'
+      ? `請將下方 JSON 陣列中每一筆語音原句${sourceClause}各自完整翻譯為自然通順的台灣慣用繁體中文，嚴格保留每筆原始 "id"，禁止合併、遺漏、回傳空白字串或直接複製外語原文。自動濾除口語贅詞並保留專有名詞精確性。`
+      : `Translate each item in the JSON array below${sourceClause} completely and naturally into ${targetLanguage}. Strictly preserve every original "id"; never merge, omit, return empty strings, or echo source text untranslated.`;
+
+  let parsedMap: Map<string, string>;
+  try {
+    const { response } = await generateContentWithRetry({
+      ai,
+      contents: `${instruction}\n\n${vocabHint}${contextBlock}待翻譯清單（JSON）：\n${payloadJson}`,
+      baseConfig: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: {
+          type: 'object',
+          properties: {
+            translations: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  translation: { type: 'string' },
+                },
+                required: ['id', 'translation'],
+              },
+            },
+          },
+          required: ['translations'],
+        },
+      },
+      attempts: [
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+        { model: FAST_TEXT_MODEL, thinkingLevel: fastThinkingLevel },
+        { model: SUMMARY_AND_QA_MODEL, thinkingLevel: ThinkingLevel.LOW },
+      ],
+      timeoutMs,
+      retryBaseDelayMs: effectiveRetryDelayMs,
+      hasExplicitRetryDelay,
+      op: 'translateBatch',
+      inputChars: totalChars,
+      onRetry,
+      onUsage,
+    });
+    parsedMap = parseBatchTranslationsJson(response.text ?? '');
+  } catch (err) {
+    const hint = formatTranslationErrorHint(err);
+    for (const item of lexicalItems) {
+      outcomes.set(item.id, { error: hint });
+    }
+    return outcomes;
+  }
+
+  for (const item of lexicalItems) {
+    const candidate = parsedMap.get(item.id) ?? '';
+    if (
+      candidate &&
+      !needsTranslationRepair(
+        item.verbatimText,
+        candidate,
+        targetLanguage,
+        inputLanguage
+      )
+    ) {
+      outcomes.set(item.id, { translatedText: candidate });
+      continue;
+    }
+
+    try {
+      const repaired = await translateUtteranceFast({
+        apiKey,
+        verbatimText: item.verbatimText,
+        inputLanguage,
+        targetLanguage,
+        customVocabulary,
+        recentContext,
+        retryBaseDelayMs,
+        retryDelayMs,
+        timeoutMs,
+        clientFactory,
+        onUsage,
+        onRetry,
+      });
+      outcomes.set(item.id, { translatedText: repaired });
+    } catch (err) {
+      outcomes.set(item.id, { error: formatTranslationErrorHint(err) });
+    }
+  }
+
+  return outcomes;
+}
+
+export interface TranslationQueueOptions {
+  /** Minimum delay (ms) enforced between starting consecutive jobs (default: 0) */
+  minIntervalMs?: number;
+  /** Maximum job starts allowed per rolling 60s window (default: Infinity) */
+  maxRequestsPerMinute?: number;
+  /** Optional label for debug logging */
+  label?: string;
+  /** Notifies UI when the queue pauses/resumes for rate-limit pacing or 429 cooldown */
+  onPacingStateChange?: (state: {
+    isThrottled: boolean;
+    waitMs: number;
+    pendingCount: number;
+  }) => void;
+}
+
+/**
+ * Concurrency-bounded, optionally rate-limited background queue.
+ * Defaults to sequential execution (maxConcurrency = 1) to protect Gemini Free Tier (~15 RPM),
+ * while allowing explicit higher concurrency for legacy tests.
  */
 export class ParallelTranslationQueue {
   private readonly maxConcurrency: number;
+  private readonly minIntervalMs: number;
+  private readonly maxRequestsPerMinute: number;
+  private readonly onPacingStateChange?: TranslationQueueOptions['onPacingStateChange'];
   private activeCount = 0;
+  private lastStartAtMs = 0;
+  private cooldownUntilMs = 0;
+  private windowStarts: number[] = [];
+  private pacingTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly queue: Array<() => Promise<void>> = [];
   private idleResolvers: Array<() => void> = [];
 
-  constructor(maxConcurrency = 3) {
-    this.maxConcurrency = maxConcurrency;
+  constructor(maxConcurrency = 1, options?: TranslationQueueOptions) {
+    this.maxConcurrency = Math.max(1, maxConcurrency);
+    this.minIntervalMs = Math.max(0, options?.minIntervalMs ?? 0);
+    this.maxRequestsPerMinute =
+      options?.maxRequestsPerMinute !== undefined &&
+      options.maxRequestsPerMinute > 0
+        ? options.maxRequestsPerMinute
+        : Infinity;
+    this.onPacingStateChange = options?.onPacingStateChange;
   }
 
   enqueue(task: () => Promise<void>): void {
@@ -1094,11 +1555,70 @@ export class ParallelTranslationQueue {
     this.pump();
   }
 
+  /**
+   * Extends the queue cooldown after a 429 rate-limit response so subsequent jobs do not burst.
+   */
+  applyCooldown(ms: number): void {
+    if (ms <= 0) return;
+    const until = Date.now() + ms;
+    this.cooldownUntilMs = Math.max(this.cooldownUntilMs, until);
+  }
+
+  private getRequiredDelayMs(now: number): number {
+    const intervalDelay =
+      this.minIntervalMs > 0 && this.lastStartAtMs > 0
+        ? Math.max(0, this.lastStartAtMs + this.minIntervalMs - now)
+        : 0;
+    const cooldownDelay = Math.max(0, this.cooldownUntilMs - now);
+
+    let rpmDelay = 0;
+    if (Number.isFinite(this.maxRequestsPerMinute)) {
+      const cutoff = now - 60_000;
+      while (this.windowStarts.length > 0 && this.windowStarts[0] <= cutoff) {
+        this.windowStarts.shift();
+      }
+      if (this.windowStarts.length >= this.maxRequestsPerMinute) {
+        rpmDelay = Math.max(0, this.windowStarts[0] + 60_000 - now);
+      }
+    }
+
+    return Math.max(intervalDelay, cooldownDelay, rpmDelay);
+  }
+
   private pump(): void {
+    if (this.pacingTimer) {
+      return;
+    }
+
     while (this.activeCount < this.maxConcurrency && this.queue.length > 0) {
+      const now = Date.now();
+      const delayMs = this.getRequiredDelayMs(now);
+      if (delayMs > 0) {
+        this.onPacingStateChange?.({
+          isThrottled: true,
+          waitMs: delayMs,
+          pendingCount: this.pendingCount,
+        });
+        this.pacingTimer = setTimeout(() => {
+          this.pacingTimer = null;
+          this.pump();
+        }, delayMs);
+        return;
+      }
+
       const job = this.queue.shift();
       if (!job) break;
       this.activeCount++;
+      this.lastStartAtMs = now;
+      if (Number.isFinite(this.maxRequestsPerMinute)) {
+        this.windowStarts.push(now);
+      }
+      this.onPacingStateChange?.({
+        isThrottled: false,
+        waitMs: 0,
+        pendingCount: this.pendingCount,
+      });
+
       job()
         .catch(() => {
           // Individual job errors are handled inside the task callback
@@ -1106,6 +1626,11 @@ export class ParallelTranslationQueue {
         .finally(() => {
           this.activeCount--;
           if (this.activeCount === 0 && this.queue.length === 0) {
+            this.onPacingStateChange?.({
+              isThrottled: false,
+              waitMs: 0,
+              pendingCount: 0,
+            });
             const resolvers = this.idleResolvers.splice(0);
             for (const r of resolvers) r();
           } else {
@@ -1119,7 +1644,17 @@ export class ParallelTranslationQueue {
    * Drops all queued tasks that have not yet started and resolves idle waiters if nothing is in-flight.
    */
   clear(): void {
+    if (this.pacingTimer) {
+      clearTimeout(this.pacingTimer);
+      this.pacingTimer = null;
+    }
+    this.cooldownUntilMs = 0;
     this.queue.length = 0;
+    this.onPacingStateChange?.({
+      isThrottled: false,
+      waitMs: 0,
+      pendingCount: this.activeCount,
+    });
     if (this.activeCount === 0) {
       const resolvers = this.idleResolvers.splice(0);
       for (const r of resolvers) r();

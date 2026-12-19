@@ -793,23 +793,29 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     expect(translated).toBe('儘管簡報語速非常快而且幾乎沒有停頓');
   });
 
-  it('EcoVadSegmenter cuts continuous non-stop German speech under 10s (soft=6.5s, hard=9.5s defaults)', () => {
+  it('EcoVadSegmenter uses relaxed continuous speech defaults (soft=14s, hard=20s)', () => {
     const emitted: Array<{ wavBase64: string; startOffsetMs: number; durationMs: number }> = [];
     const sampleChunk = new Int16Array(1600);
     const segmenter = new EcoVadSegmenter({
       onUtteranceWav: (u) => emitted.push(u),
     });
 
-    // 9.6s continuous non-stop speech -> must hit default 9.5s (95 chunks) hard ceiling
+    // 9.6s continuous non-stop speech must NOT prematurely cut under relaxed 14s/20s defaults
     for (let i = 1; i <= 96; i++) {
       segmenter.processChunk({ pcm16: sampleChunk, rms: 0.22 }, i * 100);
     }
+    expect(emitted).toHaveLength(0);
+
+    // 20.1s continuous non-stop speech hits the relaxed 20.0s (200 chunks) hard ceiling
+    for (let i = 97; i <= 201; i++) {
+      segmenter.processChunk({ pcm16: sampleChunk, rms: 0.22 }, i * 100);
+    }
     expect(emitted).toHaveLength(1);
-    expect(emitted[0].durationMs).toBeLessThanOrEqual(9500);
-    expect(emitted[0].durationMs).toBeGreaterThanOrEqual(7000);
+    expect(emitted[0].durationMs).toBeLessThanOrEqual(20000);
+    expect(emitted[0].durationMs).toBeGreaterThanOrEqual(15000);
   });
 
-  it('GeminiLiveTranscriber configures END_SENSITIVITY_HIGH (450ms) and triggers 5-8.5s cadence flush with zero-drop hold buffer', async () => {
+  it('GeminiLiveTranscriber configures END_SENSITIVITY_LOW (1200ms) and triggers cadence flush with zero-drop hold buffer', async () => {
     let capturedConfig: Record<string, unknown> | undefined;
     let capturedCb: LiveCallbacks | undefined;
     const sentInputs: Array<Record<string, unknown>> = [];
@@ -865,9 +871,9 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
         }
       | undefined;
     expect(realtimeCfg?.automaticActivityDetection?.endOfSpeechSensitivity).toBe(
-      EndSensitivity.END_SENSITIVITY_HIGH
+      EndSensitivity.END_SENSITIVITY_LOW
     );
-    expect(realtimeCfg?.automaticActivityDetection?.silenceDurationMs).toBe(450);
+    expect(realtimeCfg?.automaticActivityDetection?.silenceDurationMs).toBe(1200);
 
     // Simulate speech onset + interim sentence punctuation past softPunctuationFlushMs
     transcriber.sendPcmChunk('P1', 0.25);
@@ -917,6 +923,9 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     };
 
     const segmenter = new EcoVadSegmenter({
+      pauseCutChunks: 8,
+      trailingPadChunks: 3,
+      minSpeechActiveChunks: 2,
       onUtteranceWav: (u) => emitted.push(u),
     });
 
