@@ -498,9 +498,14 @@ describe('Bilingual Context Pairs, Glossary, Echo Repair, Client Cache & Adaptiv
       clientFactory: () => mockClient,
     });
 
-    expect(String(calls[0].contents)).toContain('FlashNote AI, Gemini Helium');
-    expect(String(calls[1].contents)).toContain('FlashNote AI');
-    expect(Object.keys(calls[0].config as Record<string, unknown>)).toEqual([
+    expect(
+      String((calls[0].config as Record<string, unknown>).systemInstruction)
+    ).toContain('FlashNote AI, Gemini Helium');
+    expect(
+      String((calls[1].config as Record<string, unknown>).systemInstruction)
+    ).toContain('FlashNote AI');
+    expect(Object.keys(calls[0].config as Record<string, unknown>).sort()).toEqual([
+      'systemInstruction',
       'thinkingConfig',
     ]);
   });

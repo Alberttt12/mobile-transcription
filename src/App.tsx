@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Clock, Coins, Leaf, Mic, Play, Settings, ShieldCheck, Zap } from 'lucide-react';
+import {
+  Check,
+  Clock,
+  Coins,
+  Leaf,
+  Mic,
+  Pencil,
+  Play,
+  Settings,
+  ShieldCheck,
+  Upload,
+  Zap,
+} from 'lucide-react';
 import {
   FAST_TEXT_MODEL,
   LIVE_TRANSCRIBE_MODEL,
@@ -18,6 +30,7 @@ import {
   type AudioInterruptionEvent,
   type PcmChunkEvent,
 } from './services/audioCapture';
+import { prepareAudioFileForTranscription } from './services/audioImport';
 import {
   formatTranslationErrorHint,
   ParallelTranslationQueue,
@@ -157,6 +170,11 @@ export const App: React.FC = () => {
     usageMonitor.getSnapshot()
   );
   const [isDemoSession, setIsDemoSession] = useState<boolean>(false);
+  const [customTitle, setCustomTitle] = useState<string>('');
+  const [isEditingTitle, setIsEditingTitle] = useState<boolean>(false);
+  const [titleDraft, setTitleDraft] = useState<string>('');
+  const [sessionCostUsd, setSessionCostUsd] = useState<number>(0);
+  const [isImportingAudio, setIsImportingAudio] = useState<boolean>(false);
 
   const subscribePwaUpdate = useCallback(
     (listener: () => void) => pwaUpdateGuard.subscribe(listener),
@@ -189,6 +207,10 @@ export const App: React.FC = () => {
   const elapsedMsRef = useRef<number>(elapsedMs);
   const latencyMetricsRef = useRef<LatencyMetrics | undefined>(latencyMetrics);
   const isDemoSessionRef = useRef<boolean>(isDemoSession);
+  const customTitleRef = useRef<string>(customTitle);
+  const sessionCostUsdRef = useRef<number>(sessionCostUsd);
+  const isImportingAudioRef = useRef<boolean>(isImportingAudio);
+  const isSettingsOpenRef = useRef<boolean>(isSettingsOpen);
 
   const audioCaptureRef = useRef<MobileAudioCapture | null>(null);
   const ringBufferRef = useRef<PreConnectRingBuffer<PcmChunkEvent>>(
@@ -287,7 +309,9 @@ export const App: React.FC = () => {
       currentQueueTierRef.current = targetTier;
     }
     if (
-      phaseRef.current === 'IDLE' &&
+      (phaseRef.current === 'IDLE' || phaseRef.current === 'COMPLETED') &&
+      !translationQueueRef.current?.isBusyOrThrottled() &&
+      !ecoQueueRef.current?.isBusyOrThrottled() &&
       currentQueueTierRef.current !== targetTier
     ) {
       translationQueueRef.current?.clear();
@@ -297,15 +321,32 @@ export const App: React.FC = () => {
       currentQueueTierRef.current = targetTier;
     }
   }, [createRateLimitedQueue, settings.apiRateTier]);
+  const sessionAbortRef = useRef<AbortController>(new AbortController());
   const qaAbortRef = useRef<AbortController | null>(null);
   const summaryAbortRef = useRef<AbortController | null>(null);
   const autoPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recordingStartAtRef = useRef<number>(0);
+  const accumulatedElapsedMsRef = useRef<number>(0);
   const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const demoTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
 
   const hasContent = segments.length > 0 || Boolean(summaryMarkdown);
-  const isRecordingActive = phase === 'CONNECTING' || phase === 'RECORDING';
+  const isRecordingActive =
+    phase === 'CONNECTING' || phase === 'RECORDING' || phase === 'PAUSED';
+
+  const getLiveElapsedMs = useCallback((): number => {
+    if (phaseRef.current === 'PAUSED') {
+      return accumulatedElapsedMsRef.current;
+    }
+    if (phaseRef.current === 'CONNECTING' || phaseRef.current === 'RECORDING') {
+      const segmentElapsed =
+        recordingStartAtRef.current > 0
+          ? Math.max(0, Date.now() - recordingStartAtRef.current)
+          : 0;
+      return accumulatedElapsedMsRef.current + segmentElapsed;
+    }
+    return elapsedMsRef.current;
+  }, []);
 
   const updateSegments = useCallback(
     (updater: (prev: TranscriptSegment[]) => TranscriptSegment[]) => {
@@ -336,20 +377,57 @@ export const App: React.FC = () => {
   }, [isDemoSession]);
 
   useEffect(() => {
+    customTitleRef.current = customTitle;
+  }, [customTitle]);
+
+  useEffect(() => {
+    sessionCostUsdRef.current = sessionCostUsd;
+  }, [sessionCostUsd]);
+
+  useEffect(() => {
+    isImportingAudioRef.current = isImportingAudio;
+  }, [isImportingAudio]);
+
+  useEffect(() => {
+    isSettingsOpenRef.current = isSettingsOpen;
+  }, [isSettingsOpen]);
+
+  useEffect(() => {
     pwaUpdateGuard.setAutoReloadBlocked(
       isRecordingActive ||
+        isImportingAudio ||
         phase === 'FINALIZING' ||
         isSummarizing ||
         isAskingQuestion ||
         hasContent
     );
-  }, [hasContent, isAskingQuestion, isRecordingActive, isSummarizing, phase]);
+  }, [
+    hasContent,
+    isAskingQuestion,
+    isImportingAudio,
+    isRecordingActive,
+    isSummarizing,
+    phase,
+  ]);
 
   useEffect(() => {
     const syncSnapshot = () => {
       setUsageSnapshot(usageMonitor.getSnapshot());
     };
     const unsubscribe = usageMonitor.subscribe(syncSnapshot);
+    const unsubscribeDelta = usageMonitor.subscribeDelta((_delta, costUsd) => {
+      if (
+        costUsd > 0 &&
+        !isDemoSessionRef.current &&
+        !isSettingsOpenRef.current &&
+        (phaseRef.current !== 'IDLE' ||
+          segmentsRef.current.length > 0 ||
+          isImportingAudioRef.current)
+      ) {
+        sessionCostUsdRef.current += costUsd;
+        setSessionCostUsd(sessionCostUsdRef.current);
+      }
+    });
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         usageMonitor.refreshDateBoundary();
@@ -368,6 +446,7 @@ export const App: React.FC = () => {
     window.addEventListener('storage', handleStorage);
     return () => {
       unsubscribe();
+      unsubscribeDelta();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('storage', handleStorage);
     };
@@ -418,6 +497,8 @@ export const App: React.FC = () => {
   const abortActiveAsyncWork = useCallback(() => {
     clearDemoTimers();
     cancelAutoPersist();
+    sessionAbortRef.current.abort();
+    sessionAbortRef.current = new AbortController();
     translationBatcherRef.current?.clear();
     inFlightTranslationIdsRef.current.clear();
     setRateLimitNotice('');
@@ -467,11 +548,22 @@ export const App: React.FC = () => {
       cancelAutoPersist();
 
       const createdAt = overrides?.createdAt ?? sessionCreatedAtRef.current;
+      const effectiveCustomTitle = (
+        overrides?.customTitle ?? customTitleRef.current
+      ).trim();
+      const effectiveCostUsd =
+        overrides?.estimatedCostUsd !== undefined
+          ? overrides.estimatedCostUsd
+          : sessionCostUsdRef.current > 0
+          ? sessionCostUsdRef.current
+          : undefined;
       const record: RecordingSessionRecord = {
         id: overrides?.id ?? sessionIdRef.current,
         title:
           overrides?.title ??
-          deriveSessionTitle(currentSegments, currentSummary, createdAt),
+          (effectiveCustomTitle ||
+            deriveSessionTitle(currentSegments, currentSummary, createdAt)),
+        ...(effectiveCustomTitle ? { customTitle: effectiveCustomTitle } : {}),
         createdAt,
         durationMs: overrides?.durationMs ?? elapsedMsRef.current,
         inputLanguage:
@@ -480,21 +572,30 @@ export const App: React.FC = () => {
           overrides?.transcriptionMode ?? sessionModeRef.current,
         targetLanguage:
           overrides?.targetLanguage ?? sessionTargetLanguageRef.current,
-        segments: currentSegments,
+        segments: [...currentSegments],
         summaryMarkdown: currentSummary,
-        chatMessages: overrides?.chatMessages ?? chatMessagesRef.current,
+        chatMessages: [...(overrides?.chatMessages ?? chatMessagesRef.current)],
         latencyMetrics:
           overrides?.latencyMetrics ?? latencyMetricsRef.current,
+        ...(effectiveCostUsd !== undefined && effectiveCostUsd > 0
+          ? { estimatedCostUsd: effectiveCostUsd }
+          : {}),
       };
 
       try {
         await saveSessionRecord(record);
-        await refreshHistory();
+        setHistoryRecords((prev) => {
+          const exists = prev.some((r) => r.id === record.id);
+          const next = exists
+            ? prev.map((r) => (r.id === record.id ? record : r))
+            : [record, ...prev];
+          return next.sort((a, b) => b.createdAt - a.createdAt);
+        });
       } catch {
         // Ignore IndexedDB unavailability / quota errors so recording flow never crashes
       }
     },
-    [cancelAutoPersist, refreshHistory]
+    [cancelAutoPersist]
   );
 
   const scheduleAutoPersist = useCallback(
@@ -504,14 +605,10 @@ export const App: React.FC = () => {
       cancelAutoPersist();
       autoPersistTimerRef.current = setTimeout(() => {
         autoPersistTimerRef.current = null;
-        const liveDuration =
-          phaseRef.current === 'CONNECTING' || phaseRef.current === 'RECORDING'
-            ? Math.max(0, Date.now() - recordingStartAtRef.current)
-            : elapsedMsRef.current;
-        void persistCurrentRecord({ durationMs: liveDuration }, gen);
+        void persistCurrentRecord({ durationMs: getLiveElapsedMs() }, gen);
       }, delayMs);
     },
-    [cancelAutoPersist, persistCurrentRecord]
+    [cancelAutoPersist, getLiveElapsedMs, persistCurrentRecord]
   );
 
   const formatRetryHint = useCallback((info: RetryEventInfo): string => {
@@ -537,40 +634,54 @@ export const App: React.FC = () => {
       if (eligible.length === 0) return;
 
       const gen = sessionGenerationRef.current;
+      const signal = sessionAbortRef.current.signal;
       const inputLang = sessionInputLanguageRef.current;
       const targetLang = sessionTargetLanguageRef.current;
       const customVocab = settingsRef.current.customVocabulary;
-      const batchIdSet = new Set(eligible.map((s) => s.id));
 
       for (const seg of eligible) {
         inFlightTranslationIdsRef.current.add(seg.id);
       }
 
-      const firstIdx = segmentsRef.current.findIndex((s) => s.id === eligible[0].id);
-      const precedingSegments =
-        firstIdx >= 0
-          ? segmentsRef.current
-              .slice(0, firstIdx)
-              .filter((s) => !s.audioRetryPending)
-              .slice(-4)
-          : segmentsRef.current
-              .filter((s) => !batchIdSet.has(s.id) && !s.audioRetryPending)
-              .slice(-4);
-      const recentContext = precedingSegments.map((s) => s.verbatimText);
-      const recentPairs: ContextPair[] = precedingSegments.map((s) => ({
-        verbatim: s.verbatimText,
-        translated:
-          s.translationStatus === 'done' && s.translatedText
-            ? s.translatedText
-            : undefined,
-      }));
-
       translationQueueRef.current?.enqueue(async () => {
         try {
-          if (sessionGenerationRef.current !== gen) return;
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+          const stillEligible: TranscriptSegment[] = [];
+          for (const candidate of eligible) {
+            const current =
+              segmentsRef.current.find((s) => s.id === candidate.id) ?? candidate;
+            if (!shouldTranslateSegment(current, options)) continue;
+            stillEligible.push(current);
+          }
+          if (stillEligible.length === 0) return;
+
+          const batchIdSet = new Set(stillEligible.map((s) => s.id));
+          const firstIdx = segmentsRef.current.findIndex(
+            (s) => s.id === stillEligible[0].id
+          );
+          const precedingSegments =
+            firstIdx >= 0
+              ? segmentsRef.current
+                  .slice(0, firstIdx)
+                  .filter((s) => !s.audioRetryPending)
+                  .slice(-4)
+              : segmentsRef.current
+                  .filter((s) => !batchIdSet.has(s.id) && !s.audioRetryPending)
+                  .slice(-4);
+          const recentContext = precedingSegments.map((s) => s.verbatimText);
+          const recentPairs: ContextPair[] = precedingSegments.map((s) => ({
+            verbatim: s.verbatimText,
+            translated:
+              s.translationStatus === 'done' && s.translatedText
+                ? s.translatedText
+                : undefined,
+          }));
+
+          let jobApiCalls = 0;
           const outcomes = await translateSegmentBatch({
             apiKey,
-            items: eligible.map((s) => ({
+            items: stillEligible.map((s) => ({
               id: s.id,
               verbatimText: s.verbatimText,
             })),
@@ -579,8 +690,15 @@ export const App: React.FC = () => {
             customVocabulary: customVocab,
             recentContext,
             recentPairs,
+            signal,
+            onApiRequest: () => {
+              jobApiCalls++;
+              if (jobApiCalls > 1) {
+                translationQueueRef.current?.recordExternalRequest();
+              }
+            },
             onRetry: (info) => {
-              if (sessionGenerationRef.current !== gen) return;
+              if (sessionGenerationRef.current !== gen || signal.aborted) return;
               if (info.isRateLimited) {
                 translationQueueRef.current?.applyCooldown(info.waitMs);
               }
@@ -604,7 +722,7 @@ export const App: React.FC = () => {
               });
             },
           });
-          if (sessionGenerationRef.current !== gen) return;
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
 
           setRateLimitNotice((prev) =>
             prev.startsWith('API 速率限制') || prev.startsWith('連線重試中')
@@ -613,7 +731,7 @@ export const App: React.FC = () => {
           );
           updateSegments((prev) => {
             let next = prev;
-            for (const seg of eligible) {
+            for (const seg of stillEligible) {
               const outcome = outcomes.get(seg.id);
               if (outcome?.translatedText) {
                 next = patchSegmentById(
@@ -644,7 +762,7 @@ export const App: React.FC = () => {
           });
           scheduleAutoPersist(400);
         } catch (err) {
-          if (sessionGenerationRef.current !== gen) return;
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
           const hint = formatTranslationErrorHint(err);
           updateSegments((prev) => {
             let next = prev;
@@ -714,6 +832,7 @@ export const App: React.FC = () => {
       const apiKey = settingsRef.current.apiKey.trim();
       if (!apiKey) return;
       const gen = sessionGenerationRef.current;
+      const signal = sessionAbortRef.current.signal;
       const inputLang = sessionInputLanguageRef.current;
       const targetLang = sessionTargetLanguageRef.current;
       const customVocab = settingsRef.current.customVocabulary;
@@ -721,7 +840,7 @@ export const App: React.FC = () => {
 
       setPendingEcoUtterances((n) => n + 1);
       ecoQueueRef.current?.enqueue(async () => {
-        if (sessionGenerationRef.current !== gen) return;
+        if (sessionGenerationRef.current !== gen || signal.aborted) return;
         try {
           const preceding = segmentsRef.current
             .filter(
@@ -747,6 +866,7 @@ export const App: React.FC = () => {
                 : undefined,
           }));
 
+          let jobApiCalls = 0;
           const result = await transcribeAndTranslateWavEco({
             apiKey,
             wavBase64,
@@ -756,15 +876,22 @@ export const App: React.FC = () => {
             recentContext,
             recentPairs,
             overlapFromPrevious: Boolean(hasOverlapWithPrevious && immediatePrev),
+            signal,
+            onApiRequest: () => {
+              jobApiCalls++;
+              if (jobApiCalls > 1) {
+                ecoQueueRef.current?.recordExternalRequest();
+              }
+            },
             onRetry: (info) => {
-              if (sessionGenerationRef.current !== gen) return;
+              if (sessionGenerationRef.current !== gen || signal.aborted) return;
               if (info.isRateLimited) {
                 ecoQueueRef.current?.applyCooldown(info.waitMs);
               }
               setRateLimitNotice(formatRetryHint(info));
             },
           });
-          if (sessionGenerationRef.current !== gen) return;
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
 
           setRateLimitNotice((prev) =>
             prev.startsWith('API 速率限制') || prev.startsWith('連線重試中')
@@ -774,6 +901,7 @@ export const App: React.FC = () => {
 
           let verbatimText = result.verbatimText;
           if (!verbatimText) return;
+          audioCaptureRef.current?.disableFallbackBuffering();
 
           let translatedText = result.translatedText;
           if (hasOverlapWithPrevious) {
@@ -893,7 +1021,7 @@ export const App: React.FC = () => {
             enqueueSegmentTranslation(nextSegNeedsRetranslation);
           }
         } catch (err) {
-          if (sessionGenerationRef.current !== gen) return;
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
           const failedSeg: TranscriptSegment = {
             id: crypto.randomUUID(),
             timestampMs: startOffsetMs,
@@ -926,6 +1054,11 @@ export const App: React.FC = () => {
         } finally {
           if (sessionGenerationRef.current === gen) {
             setPendingEcoUtterances((n) => Math.max(0, n - 1));
+            if ((ecoQueueRef.current?.pendingCount ?? 0) <= 1) {
+              setStatusNotice((prev) =>
+                prev.startsWith('尚有尾段語音') ? '' : prev
+              );
+            }
           }
         }
       });
@@ -977,16 +1110,27 @@ export const App: React.FC = () => {
     isAskingQuestionRef.current = false;
     setIsAskingQuestion(false);
     elapsedMsRef.current = 0;
+    accumulatedElapsedMsRef.current = 0;
+    recordingStartAtRef.current = 0;
     lastRenderedSecRef.current = -1;
     setElapsedMs(0);
     lastRenderedRmsRef.current = 0;
     setAudioRms(0);
+    customTitleRef.current = '';
+    setCustomTitle('');
+    setIsEditingTitle(false);
+    setTitleDraft('');
+    sessionCostUsdRef.current = 0;
+    setSessionCostUsd(0);
+    isImportingAudioRef.current = false;
+    setIsImportingAudio(false);
     setIsWakeLockActive(false);
     setIsVadSpeaking(false);
     setVadSavedPercent(0);
     setPendingEcoUtterances(0);
     latencyMetricsRef.current = undefined;
     setLatencyMetrics(undefined);
+    setFinalizingTickMs(0);
     setErrorBanner('');
     setStatusNotice('');
     setRateLimitNotice('');
@@ -1012,6 +1156,8 @@ export const App: React.FC = () => {
     liveVadGateRef.current = null;
     ecoSegmenterRef.current = null;
     elapsedMsRef.current = 0;
+    accumulatedElapsedMsRef.current = 0;
+    recordingStartAtRef.current = 0;
     lastRenderedSecRef.current = -1;
     setElapsedMs(0);
     lastRenderedRmsRef.current = 0;
@@ -1028,7 +1174,9 @@ export const App: React.FC = () => {
     if (
       phaseRef.current === 'CONNECTING' ||
       phaseRef.current === 'RECORDING' ||
-      phaseRef.current === 'FINALIZING'
+      phaseRef.current === 'PAUSED' ||
+      phaseRef.current === 'FINALIZING' ||
+      isImportingAudioRef.current
     ) {
       return;
     }
@@ -1052,10 +1200,12 @@ export const App: React.FC = () => {
     setPhase('CONNECTING');
     setErrorBanner('');
 
-    const startedAt = Date.now();
-    recordingStartAtRef.current = startedAt;
-    sessionCreatedAtRef.current = startedAt;
-    setSessionCreatedAt(startedAt);
+    // Keep recordingStartAtRef at 0 until mic capture actually starts so permission prompt time isn't counted
+    accumulatedElapsedMsRef.current = 0;
+    recordingStartAtRef.current = 0;
+    const sessionStartWallMs = Date.now();
+    sessionCreatedAtRef.current = sessionStartWallMs;
+    setSessionCreatedAt(sessionStartWallMs);
 
     ringBufferRef.current.clear();
     liveVadGateRef.current = null;
@@ -1068,7 +1218,7 @@ export const App: React.FC = () => {
     lastRenderedSecRef.current = -1;
     lastRenderedRmsRef.current = 0;
     timerIntervalRef.current = setInterval(() => {
-      const ms = Math.max(0, Date.now() - recordingStartAtRef.current);
+      const ms = getLiveElapsedMs();
       elapsedMsRef.current = ms;
       const wholeSec = Math.floor(ms / 1000);
       if (wholeSec !== lastRenderedSecRef.current) {
@@ -1079,6 +1229,7 @@ export const App: React.FC = () => {
 
     const handleAudioInterruption = (event: AudioInterruptionEvent) => {
       if (sessionGenerationRef.current !== gen) return;
+      if (phaseRef.current === 'PAUSED') return;
       if (event.kind === 'interrupted') {
         setStatusNotice(event.message);
       } else if (event.kind === 'resumed') {
@@ -1109,8 +1260,12 @@ export const App: React.FC = () => {
         await audioCapture.start(
           (chunk) => {
             if (sessionGenerationRef.current !== gen) return;
+            if (phaseRef.current === 'PAUSED') return;
+            if (recordingStartAtRef.current === 0) {
+              recordingStartAtRef.current = Date.now();
+            }
             updateAudioRmsThrottled(chunk.rms);
-            const offsetMs = Math.max(0, Date.now() - recordingStartAtRef.current);
+            const offsetMs = getLiveElapsedMs();
             ecoSegmenter.processChunk(chunk, offsetMs);
           },
           (locked) => {
@@ -1122,6 +1277,9 @@ export const App: React.FC = () => {
         if (sessionGenerationRef.current !== gen) {
           await audioCapture.stop();
           return;
+        }
+        if (recordingStartAtRef.current === 0) {
+          recordingStartAtRef.current = Date.now();
         }
         phaseRef.current = 'RECORDING';
         setPhase('RECORDING');
@@ -1189,9 +1347,13 @@ export const App: React.FC = () => {
         },
         onFinalSegment: (verbatimText, languageCode, utteranceStartAtMs) => {
           if (sessionGenerationRef.current !== gen) return;
+          const activeSegElapsed =
+            recordingStartAtRef.current > 0
+              ? Math.max(0, (utteranceStartAtMs ?? Date.now()) - recordingStartAtRef.current)
+              : 0;
           const offsetMs = Math.max(
             0,
-            (utteranceStartAtMs ?? Date.now()) - recordingStartAtRef.current
+            accumulatedElapsedMsRef.current + activeSegElapsed
           );
           const newSegment: TranscriptSegment = {
             id: crypto.randomUUID(),
@@ -1203,6 +1365,7 @@ export const App: React.FC = () => {
             detectedLanguage: languageCode,
           };
           updateSegments((prev) => appendCommittedSegment(prev, newSegment));
+          audioCaptureRef.current?.disableFallbackBuffering();
           logInterimCommit({
             source: 'app-append',
             chars: verbatimText.length,
@@ -1215,6 +1378,10 @@ export const App: React.FC = () => {
         onStatusNotice: (notice) => {
           if (sessionGenerationRef.current !== gen) return;
           setStatusNotice(notice);
+        },
+        onReconnected: () => {
+          if (sessionGenerationRef.current !== gen) return;
+          setErrorBanner('');
         },
         onUsage: (delta) => {
           usageMonitor.recordUsage(delta);
@@ -1233,6 +1400,10 @@ export const App: React.FC = () => {
         audioCapture.start(
           (chunk) => {
             if (sessionGenerationRef.current !== gen) return;
+            if (phaseRef.current === 'PAUSED') return;
+            if (recordingStartAtRef.current === 0) {
+              recordingStartAtRef.current = Date.now();
+            }
             updateAudioRmsThrottled(chunk.rms);
             ringBufferRef.current.push(chunk);
           },
@@ -1248,6 +1419,9 @@ export const App: React.FC = () => {
         await audioCapture.stop();
         transcriber.close();
         return;
+      }
+      if (recordingStartAtRef.current === 0) {
+        recordingStartAtRef.current = Date.now();
       }
       phaseRef.current = 'RECORDING';
       setPhase('RECORDING');
@@ -1274,6 +1448,7 @@ export const App: React.FC = () => {
   }, [
     enqueueEcoUtterance,
     enqueueSegmentTranslation,
+    getLiveElapsedMs,
     resetSessionWorkspace,
     scheduleAutoPersist,
     showToast,
@@ -1281,8 +1456,83 @@ export const App: React.FC = () => {
     updateSegments,
   ]);
 
+  const handlePauseRecording = useCallback(() => {
+    if (phaseRef.current !== 'RECORDING' || isDemoSessionRef.current) return;
+    const accumulated = getLiveElapsedMs();
+    accumulatedElapsedMsRef.current = accumulated;
+    recordingStartAtRef.current = 0;
+    elapsedMsRef.current = accumulated;
+    lastRenderedSecRef.current = Math.floor(accumulated / 1000);
+    setElapsedMs(accumulated);
+
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+
+    phaseRef.current = 'PAUSED';
+    setPhase('PAUSED');
+    lastRenderedRmsRef.current = 0;
+    setAudioRms(0);
+    setIsVadSpeaking(false);
+
+    void audioCaptureRef.current?.pause();
+    if (recordingModeRef.current === 'eco') {
+      ecoSegmenterRef.current?.flushRemaining();
+    } else {
+      liveVadGateRef.current?.pause();
+      transcriberRef.current?.pause();
+    }
+    scheduleAutoPersist(200);
+  }, [getLiveElapsedMs, scheduleAutoPersist]);
+
+  const handleResumeRecording = useCallback(async () => {
+    if (phaseRef.current !== 'PAUSED' || isDemoSessionRef.current) return;
+    const gen = sessionGenerationRef.current;
+
+    try {
+      if (recordingModeRef.current !== 'eco' && transcriberRef.current) {
+        setStatusNotice('正在恢復錄音連線⋯');
+        await transcriberRef.current.resume();
+        if (sessionGenerationRef.current !== gen || phaseRef.current !== 'PAUSED') {
+          setStatusNotice('');
+          return;
+        }
+        setStatusNotice('');
+      }
+      await audioCaptureRef.current?.resume();
+    } catch (err) {
+      if (sessionGenerationRef.current !== gen) return;
+      setStatusNotice('');
+      setErrorBanner(
+        err instanceof Error
+          ? `恢復錄音失敗：${err.message}`
+          : '恢復麥克風失敗，請確認錄音權限。'
+      );
+      return;
+    }
+    if (sessionGenerationRef.current !== gen || phaseRef.current !== 'PAUSED') {
+      return;
+    }
+
+    recordingStartAtRef.current = Date.now();
+    phaseRef.current = 'RECORDING';
+    setPhase('RECORDING');
+
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    timerIntervalRef.current = setInterval(() => {
+      const ms = getLiveElapsedMs();
+      elapsedMsRef.current = ms;
+      const wholeSec = Math.floor(ms / 1000);
+      if (wholeSec !== lastRenderedSecRef.current) {
+        lastRenderedSecRef.current = wholeSec;
+        setElapsedMs(ms);
+      }
+    }, 200);
+  }, [getLiveElapsedMs]);
+
   const handleStopRecording = useCallback(async () => {
-    if (phaseRef.current !== 'RECORDING') return;
+    if (phaseRef.current !== 'RECORDING' && phaseRef.current !== 'PAUSED') return;
     const gen = sessionGenerationRef.current;
 
     if (isDemoSessionRef.current) {
@@ -1291,7 +1541,9 @@ export const App: React.FC = () => {
         clearInterval(timerIntervalRef.current);
         timerIntervalRef.current = null;
       }
-      const finalDemoMs = Math.max(0, Date.now() - recordingStartAtRef.current);
+      const finalDemoMs = getLiveElapsedMs();
+      accumulatedElapsedMsRef.current = 0;
+      recordingStartAtRef.current = 0;
       elapsedMsRef.current = finalDemoMs;
       setElapsedMs(finalDemoMs);
       interimTextRef.current = '';
@@ -1353,7 +1605,9 @@ export const App: React.FC = () => {
     }
 
     const tStop = performance.now();
-    const finalDurationMs = Math.max(0, Date.now() - recordingStartAtRef.current);
+    const finalDurationMs = getLiveElapsedMs();
+    accumulatedElapsedMsRef.current = 0;
+    recordingStartAtRef.current = 0;
     elapsedMsRef.current = finalDurationMs;
     setElapsedMs(finalDurationMs);
 
@@ -1378,11 +1632,9 @@ export const App: React.FC = () => {
     const activeMode = recordingModeRef.current;
     let capturedVadSavedPercent: number | undefined;
 
+    const activeCapture = audioCaptureRef.current;
     try {
-      const activeCapture = audioCaptureRef.current;
-      const fallbackWavBase64 = activeCapture?.exportFallbackWavBase64() ?? null;
       await activeCapture?.stop();
-      activeCapture?.clearFallbackBuffer();
       audioCaptureRef.current = null;
       ringBufferRef.current.clear();
 
@@ -1397,46 +1649,58 @@ export const App: React.FC = () => {
           ecoSegmenterRef.current = null;
         }
         ecoQueueRef.current?.expediteIfSafe();
-        await ecoQueueRef.current?.waitForIdle(10_000);
+        await ecoQueueRef.current?.waitForIdle(20_000);
         if (sessionGenerationRef.current !== gen) return;
-        if ((ecoQueueRef.current?.pendingCount ?? 0) === 0) {
+        const remainingEcoJobs = ecoQueueRef.current?.pendingCount ?? 0;
+        if (remainingEcoJobs === 0) {
           setPendingEcoUtterances(0);
+        } else {
+          setStatusNotice('尚有尾段語音於背景轉譯中，完成後可點「重新總結」更新摘要');
         }
 
-        if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
-          try {
-            const recovered = await transcribeAndTranslateWavEco({
-              apiKey,
-              wavBase64: fallbackWavBase64,
-              inputLanguage: sessionInputLanguageRef.current,
-              targetLanguage: sessionTargetLanguageRef.current,
-              customVocabulary: settingsRef.current.customVocabulary,
-            });
-            if (sessionGenerationRef.current !== gen) return;
-            if (recovered.verbatimText) {
-              const hasValidTranslation =
-                Boolean(recovered.translatedText) && !recovered.translationFailed;
-              const recoveredSeg: TranscriptSegment = {
-                id: crypto.randomUUID(),
-                timestampMs: 0,
-                formattedTime: '00:00',
-                verbatimText: recovered.verbatimText,
-                translatedText: hasValidTranslation ? recovered.translatedText : '',
-                translationStatus: hasValidTranslation ? 'done' : 'error',
-                ...(!hasValidTranslation
-                  ? { translationError: '未能產出目標語言譯文' }
-                  : {}),
-                detectedLanguage: recovered.detectedLanguage,
-              };
-              updateSegments((prev) => appendCommittedSegment(prev, recoveredSeg));
+        if (segmentsRef.current.length === 0 && remainingEcoJobs === 0 && apiKey) {
+          const fallbackWavBase64 = activeCapture?.exportFallbackWavBase64() ?? null;
+          if (fallbackWavBase64) {
+            const sessionSignal = sessionAbortRef.current.signal;
+            try {
+              const recovered = await transcribeAndTranslateWavEco({
+                apiKey,
+                wavBase64: fallbackWavBase64,
+                inputLanguage: sessionInputLanguageRef.current,
+                targetLanguage: sessionTargetLanguageRef.current,
+                customVocabulary: settingsRef.current.customVocabulary,
+                signal: sessionSignal,
+                onApiRequest: () => {
+                  translationQueueRef.current?.recordExternalRequest();
+                  ecoQueueRef.current?.recordExternalRequest();
+                },
+              });
+              if (sessionGenerationRef.current !== gen || sessionSignal.aborted) return;
+              if (recovered.verbatimText) {
+                const hasValidTranslation =
+                  Boolean(recovered.translatedText) && !recovered.translationFailed;
+                const recoveredSeg: TranscriptSegment = {
+                  id: crypto.randomUUID(),
+                  timestampMs: 0,
+                  formattedTime: '00:00',
+                  verbatimText: recovered.verbatimText,
+                  translatedText: hasValidTranslation ? recovered.translatedText : '',
+                  translationStatus: hasValidTranslation ? 'done' : 'error',
+                  ...(!hasValidTranslation
+                    ? { translationError: '未能產出目標語言譯文' }
+                    : {}),
+                  detectedLanguage: recovered.detectedLanguage,
+                };
+                updateSegments((prev) => appendCommittedSegment(prev, recoveredSeg));
+              }
+            } catch (err) {
+              if (sessionGenerationRef.current !== gen || sessionSignal.aborted) return;
+              setErrorBanner(
+                err instanceof Error
+                  ? `短音訊補救轉譯失敗：${err.message}`
+                  : '短音訊補救轉譯失敗，請檢查網路或 API Key。'
+              );
             }
-          } catch (err) {
-            if (sessionGenerationRef.current !== gen) return;
-            setErrorBanner(
-              err instanceof Error
-                ? `短音訊補救轉譯失敗：${err.message}`
-                : '短音訊補救轉譯失敗，請檢查網路或 API Key。'
-            );
           }
         }
       } else {
@@ -1455,34 +1719,43 @@ export const App: React.FC = () => {
 
         // Safety net: if Live stream produced 0 segments on an ultra-short clip despite audible voice,
         // transcribe directly from the in-memory WAV buffer in ~1s so no speech is ever lost!
-        if (segmentsRef.current.length === 0 && fallbackWavBase64 && apiKey) {
-          try {
-            const recoveredText = await transcribeWavFallbackFast({
-              apiKey,
-              wavBase64: fallbackWavBase64,
-              inputLanguage: sessionInputLanguageRef.current,
-              customVocabulary: settingsRef.current.customVocabulary,
-            });
-            if (sessionGenerationRef.current !== gen) return;
-            if (recoveredText) {
-              const recoveredSeg: TranscriptSegment = {
-                id: crypto.randomUUID(),
-                timestampMs: 0,
-                formattedTime: '00:00',
-                verbatimText: recoveredText,
-                translatedText: '',
-                translationStatus: 'pending',
-              };
-              updateSegments((prev) => appendCommittedSegment(prev, recoveredSeg));
-              enqueueSegmentTranslation(recoveredSeg);
+        if (segmentsRef.current.length === 0 && apiKey) {
+          const fallbackWavBase64 = activeCapture?.exportFallbackWavBase64() ?? null;
+          if (fallbackWavBase64) {
+            const sessionSignal = sessionAbortRef.current.signal;
+            try {
+              const recoveredText = await transcribeWavFallbackFast({
+                apiKey,
+                wavBase64: fallbackWavBase64,
+                inputLanguage: sessionInputLanguageRef.current,
+                customVocabulary: settingsRef.current.customVocabulary,
+                signal: sessionSignal,
+                onApiRequest: () => {
+                  translationQueueRef.current?.recordExternalRequest();
+                  ecoQueueRef.current?.recordExternalRequest();
+                },
+              });
+              if (sessionGenerationRef.current !== gen || sessionSignal.aborted) return;
+              if (recoveredText) {
+                const recoveredSeg: TranscriptSegment = {
+                  id: crypto.randomUUID(),
+                  timestampMs: 0,
+                  formattedTime: '00:00',
+                  verbatimText: recoveredText,
+                  translatedText: '',
+                  translationStatus: 'pending',
+                };
+                updateSegments((prev) => appendCommittedSegment(prev, recoveredSeg));
+                enqueueSegmentTranslation(recoveredSeg);
+              }
+            } catch (err) {
+              if (sessionGenerationRef.current !== gen || sessionSignal.aborted) return;
+              setErrorBanner(
+                err instanceof Error
+                  ? `短音訊補救轉錄失敗：${err.message}`
+                  : '短音訊補救轉錄失敗，請檢查網路或 API Key。'
+              );
             }
-          } catch (err) {
-            if (sessionGenerationRef.current !== gen) return;
-            setErrorBanner(
-              err instanceof Error
-                ? `短音訊補救轉錄失敗：${err.message}`
-                : '短音訊補救轉錄失敗，請檢查網路或 API Key。'
-            );
           }
         }
 
@@ -1562,6 +1835,10 @@ export const App: React.FC = () => {
           targetLanguage: sessionTargetLanguageRef.current,
           customVocabulary: settingsRef.current.customVocabulary,
           signal: summaryController.signal,
+          onApiRequest: () => {
+            translationQueueRef.current?.recordExternalRequest();
+            ecoQueueRef.current?.recordExternalRequest();
+          },
           onChunk: (partial) => {
             if (
               sessionGenerationRef.current !== gen ||
@@ -1663,6 +1940,7 @@ export const App: React.FC = () => {
         );
       }
     } finally {
+      activeCapture?.clearFallbackBuffer();
       clearInterval(stopwatchTimer);
       if (sessionGenerationRef.current === gen) {
         isSummarizingRef.current = false;
@@ -1676,6 +1954,7 @@ export const App: React.FC = () => {
     clearDemoTimers,
     dispatchTranslationBatch,
     enqueueSegmentTranslation,
+    getLiveElapsedMs,
     persistCurrentRecord,
     showToast,
     updateSegments,
@@ -1687,6 +1966,7 @@ export const App: React.FC = () => {
       isSummarizingRef.current ||
       phaseRef.current === 'CONNECTING' ||
       phaseRef.current === 'RECORDING' ||
+      phaseRef.current === 'PAUSED' ||
       phaseRef.current === 'FINALIZING'
     ) {
       return;
@@ -1720,6 +2000,10 @@ export const App: React.FC = () => {
         targetLanguage: sessionTargetLanguageRef.current,
         customVocabulary: settingsRef.current.customVocabulary,
         signal: controller.signal,
+        onApiRequest: () => {
+          translationQueueRef.current?.recordExternalRequest();
+          ecoQueueRef.current?.recordExternalRequest();
+        },
         onChunk: (partial) => {
           if (
             sessionGenerationRef.current !== gen ||
@@ -1763,6 +2047,312 @@ export const App: React.FC = () => {
     }
   }, [persistCurrentRecord]);
 
+  const handleCancelSummary = useCallback(() => {
+    const gen = sessionGenerationRef.current;
+    if (summaryAbortRef.current) {
+      summaryAbortRef.current.abort();
+      summaryAbortRef.current = null;
+    }
+    isSummarizingRef.current = false;
+    setIsSummarizing(false);
+    if (phaseRef.current === 'FINALIZING') {
+      phaseRef.current = 'COMPLETED';
+      setPhase('COMPLETED');
+      void persistCurrentRecord({ summaryMarkdown: summaryMarkdownRef.current }, gen);
+    }
+    showToast('已取消總結產出');
+  }, [persistCurrentRecord, showToast]);
+
+  const handleCancelImport = useCallback(() => {
+    sessionGenerationRef.current += 1;
+    const nextGen = sessionGenerationRef.current;
+    abortActiveAsyncWork();
+    isImportingAudioRef.current = false;
+    setIsImportingAudio(false);
+    isSummarizingRef.current = false;
+    setIsSummarizing(false);
+    setStatusNotice('');
+    const hasPartialSegments = segmentsRef.current.length > 0;
+    const nextPhase: RecorderPhase = hasPartialSegments ? 'COMPLETED' : 'IDLE';
+    phaseRef.current = nextPhase;
+    setPhase(nextPhase);
+    if (hasPartialSegments) {
+      void persistCurrentRecord(
+        {
+          durationMs: elapsedMsRef.current,
+          segments: [...segmentsRef.current],
+          summaryMarkdown: summaryMarkdownRef.current,
+        },
+        nextGen
+      );
+    }
+    showToast('已取消匯入轉錄');
+  }, [abortActiveAsyncWork, persistCurrentRecord, showToast]);
+
+  const handleImportAudioFile = useCallback(
+    async (file: File) => {
+      if (
+        phaseRef.current === 'CONNECTING' ||
+        phaseRef.current === 'RECORDING' ||
+        phaseRef.current === 'PAUSED' ||
+        phaseRef.current === 'FINALIZING' ||
+        isImportingAudioRef.current
+      ) {
+        return;
+      }
+
+      const apiKey = settingsRef.current.apiKey.trim();
+      if (!apiKey) {
+        setIsSettingsOpen(true);
+        setErrorBanner('請先在設定中輸入你的 Gemini API Key 才能匯入音檔轉錄。');
+        return;
+      }
+
+      resetSessionWorkspace();
+      // Imported audio always runs batch transcribe + translation, never Eco mode
+      sessionModeRef.current = 'live';
+      setSessionMode('live');
+      const gen = sessionGenerationRef.current;
+      const baseTitle = file.name.replace(/\.[^/.]+$/, '').trim().slice(0, 60);
+      if (baseTitle) {
+        customTitleRef.current = baseTitle;
+        setCustomTitle(baseTitle);
+      }
+
+      isImportingAudioRef.current = true;
+      setIsImportingAudio(true);
+      phaseRef.current = 'FINALIZING';
+      setPhase('FINALIZING');
+      setStatusNotice('正在解碼與切分音檔⋯');
+      setErrorBanner('');
+      setActiveTab('transcript');
+
+      const tStart = performance.now();
+      const signal = sessionAbortRef.current.signal;
+      let summaryController: AbortController | null = null;
+
+      try {
+        const { chunks, durationMs } = await prepareAudioFileForTranscription(file);
+        if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+        if (durationMs > 0) {
+          elapsedMsRef.current = durationMs;
+          lastRenderedSecRef.current = Math.floor(durationMs / 1000);
+          setElapsedMs(durationMs);
+        }
+
+        const isPaidTier = settingsRef.current.apiRateTier === 'paid';
+        const pendingBatch: TranscriptSegment[] = [];
+        const flushBatch = () => {
+          if (pendingBatch.length === 0) return;
+          const batch = pendingBatch.splice(0, pendingBatch.length);
+          dispatchTranslationBatch(batch);
+        };
+
+        for (let idx = 0; idx < chunks.length; idx++) {
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
+          const chunk = chunks[idx];
+          setStatusNotice(`轉錄音檔 ${idx + 1}/${chunks.length}⋯`);
+
+          const verbatimText = await transcribeWavFallbackFast({
+            apiKey,
+            wavBase64: chunk.wavBase64,
+            mimeType: chunk.mimeType,
+            inputLanguage: sessionInputLanguageRef.current,
+            customVocabulary: settingsRef.current.customVocabulary,
+            signal,
+            onApiRequest: () => {
+              translationQueueRef.current?.recordExternalRequest();
+              ecoQueueRef.current?.recordExternalRequest();
+            },
+            onRetry: (info) => {
+              if (sessionGenerationRef.current !== gen || signal.aborted) return;
+              if (info.isRateLimited) {
+                translationQueueRef.current?.applyCooldown(info.waitMs);
+              }
+              setRateLimitNotice(formatRetryHint(info));
+            },
+          });
+          if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+          setRateLimitNotice((prev) =>
+            prev.startsWith('API 速率限制') || prev.startsWith('連線重試中')
+              ? ''
+              : prev
+          );
+
+          const trimmed = verbatimText.trim();
+          if (!trimmed) continue;
+
+          const seg: TranscriptSegment = {
+            id: crypto.randomUUID(),
+            timestampMs: chunk.startOffsetMs,
+            formattedTime: formatElapsedTimestamp(chunk.startOffsetMs),
+            verbatimText: trimmed,
+            translatedText: '',
+            translationStatus: 'pending',
+          };
+          updateSegments((prev) => appendCommittedSegment(prev, seg));
+          if (shouldTranslateSegment(seg)) {
+            pendingBatch.push(seg);
+            if (isPaidTier && pendingBatch.length >= 3) {
+              flushBatch();
+            }
+          }
+        }
+
+        if (isPaidTier) {
+          flushBatch();
+        } else {
+          for (let i = 0; i < pendingBatch.length; i += 3) {
+            dispatchTranslationBatch(pendingBatch.slice(i, i + 3));
+          }
+          pendingBatch.length = 0;
+        }
+        if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+        if (segmentsRef.current.length === 0) {
+          setStatusNotice('');
+          setErrorBanner('未從音檔偵測到可辨識的語音內容。');
+          phaseRef.current = 'IDLE';
+          setPhase('IDLE');
+          return;
+        }
+
+        setStatusNotice('等待翻譯完成並產出摘要⋯');
+        translationQueueRef.current?.expediteIfSafe();
+        const waitBudgetMs = Math.min(
+          90_000,
+          Math.max(20_000, (translationQueueRef.current?.pendingCount ?? 0) * 12_000)
+        );
+        await (translationQueueRef.current?.waitForIdle(waitBudgetMs) ?? Promise.resolve());
+        if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+        const stopToTranscriptMs = Math.round(performance.now() - tStart);
+        const preSummaryMetrics: LatencyMetrics = { stopToTranscriptMs };
+        latencyMetricsRef.current = preSummaryMetrics;
+        setLatencyMetrics(preSummaryMetrics);
+
+        // Phase A persistence: ensure imported transcript is saved before summary streaming
+        await persistCurrentRecord(
+          {
+            durationMs: elapsedMsRef.current,
+            segments: [...segmentsRef.current],
+            summaryMarkdown: '',
+            latencyMetrics: preSummaryMetrics,
+          },
+          gen
+        );
+        if (sessionGenerationRef.current !== gen || signal.aborted) return;
+
+        setStatusNotice('正在串流產出重點總結⋯');
+        setActiveTab('summary');
+        isSummarizingRef.current = true;
+        setIsSummarizing(true);
+
+        summaryController = new AbortController();
+        summaryAbortRef.current = summaryController;
+
+        const fullSummary = await streamStructuredSummary({
+          apiKey,
+          segments: segmentsRef.current,
+          targetLanguage: sessionTargetLanguageRef.current,
+          customVocabulary: settingsRef.current.customVocabulary,
+          signal: summaryController.signal,
+          onApiRequest: () => {
+            translationQueueRef.current?.recordExternalRequest();
+            ecoQueueRef.current?.recordExternalRequest();
+          },
+          onChunk: (partial) => {
+            if (
+              sessionGenerationRef.current !== gen ||
+              summaryController?.signal.aborted
+            ) {
+              return;
+            }
+            summaryMarkdownRef.current = partial;
+            setSummaryMarkdown(partial);
+          },
+        });
+
+        if (
+          sessionGenerationRef.current !== gen ||
+          summaryController.signal.aborted
+        ) {
+          return;
+        }
+
+        const metrics: LatencyMetrics = {
+          stopToTranscriptMs,
+          stopToCompleteMs: Math.round(performance.now() - tStart),
+        };
+        summaryMarkdownRef.current = fullSummary;
+        setSummaryMarkdown(fullSummary);
+        latencyMetricsRef.current = metrics;
+        setLatencyMetrics(metrics);
+        phaseRef.current = 'COMPLETED';
+        setPhase('COMPLETED');
+
+        await persistCurrentRecord(
+          {
+            durationMs: elapsedMsRef.current,
+            segments: [...segmentsRef.current],
+            summaryMarkdown: fullSummary,
+            latencyMetrics: metrics,
+          },
+          gen
+        );
+        showToast('音檔轉錄與摘要完成');
+      } catch (err) {
+        if (
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          sessionGenerationRef.current !== gen ||
+          signal.aborted
+        ) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : '匯入音檔轉錄時發生錯誤。';
+        setErrorBanner(`音檔轉錄失敗：${msg}`);
+        const nextPhase: RecorderPhase =
+          segmentsRef.current.length > 0 ? 'COMPLETED' : 'IDLE';
+        phaseRef.current = nextPhase;
+        setPhase(nextPhase);
+        if (segmentsRef.current.length > 0) {
+          await persistCurrentRecord(
+            {
+              durationMs: elapsedMsRef.current,
+              segments: [...segmentsRef.current],
+              summaryMarkdown: summaryMarkdownRef.current,
+              latencyMetrics: latencyMetricsRef.current,
+            },
+            gen
+          );
+        }
+      } finally {
+        if (summaryController && summaryAbortRef.current === summaryController) {
+          summaryAbortRef.current = null;
+        }
+        if (sessionGenerationRef.current === gen) {
+          isImportingAudioRef.current = false;
+          setIsImportingAudio(false);
+          isSummarizingRef.current = false;
+          setIsSummarizing(false);
+          setStatusNotice('');
+        }
+      }
+    },
+    [
+      dispatchTranslationBatch,
+      formatRetryHint,
+      persistCurrentRecord,
+      resetSessionWorkspace,
+      showToast,
+      updateSegments,
+    ]
+  );
+
   const handleRunInteractiveDemo = useCallback(() => {
     resetSessionWorkspace();
     const gen = sessionGenerationRef.current;
@@ -1775,6 +2365,7 @@ export const App: React.FC = () => {
     phaseRef.current = 'RECORDING';
     setPhase('RECORDING');
     setIsVadSpeaking(true);
+    accumulatedElapsedMsRef.current = 0;
     const startedAt = Date.now();
     recordingStartAtRef.current = startedAt;
 
@@ -1782,7 +2373,7 @@ export const App: React.FC = () => {
     lastRenderedSecRef.current = -1;
     lastRenderedRmsRef.current = 0;
     timerIntervalRef.current = setInterval(() => {
-      const ms = Math.max(0, Date.now() - recordingStartAtRef.current);
+      const ms = getLiveElapsedMs();
       elapsedMsRef.current = ms;
       const wholeSec = Math.floor(ms / 1000);
       if (wholeSec !== lastRenderedSecRef.current) {
@@ -1913,7 +2504,7 @@ export const App: React.FC = () => {
     }, 3200);
 
     demoTimersRef.current.push(t1, t2, t3, t4);
-  }, [resetSessionWorkspace, updateAudioRmsThrottled]);
+  }, [getLiveElapsedMs, resetSessionWorkspace, updateAudioRmsThrottled]);
 
   const handleRetryTranslation = useCallback(
     (segmentId: string) => {
@@ -1936,6 +2527,7 @@ export const App: React.FC = () => {
         retryingEcoIdsRef.current.add(segmentId);
 
         const gen = sessionGenerationRef.current;
+        const signal = sessionAbortRef.current.signal;
         const inputLang = sessionInputLanguageRef.current;
         const targetLang = sessionTargetLanguageRef.current;
         const customVocab = settingsRef.current.customVocabulary;
@@ -1958,7 +2550,7 @@ export const App: React.FC = () => {
 
         ecoQueueRef.current?.enqueue(async () => {
           try {
-            if (sessionGenerationRef.current !== gen) return;
+            if (sessionGenerationRef.current !== gen || signal.aborted) return;
             const preceding = segmentsRef.current
               .filter(
                 (s) =>
@@ -1984,6 +2576,7 @@ export const App: React.FC = () => {
                   : undefined,
             }));
 
+            let jobApiCalls = 0;
             const result = await transcribeAndTranslateWavEco({
               apiKey,
               wavBase64: failedEco.wavBase64,
@@ -1995,8 +2588,15 @@ export const App: React.FC = () => {
               overlapFromPrevious: Boolean(
                 failedEco.hasOverlapWithPrevious && immediatePrev
               ),
+              signal,
+              onApiRequest: () => {
+                jobApiCalls++;
+                if (jobApiCalls > 1) {
+                  ecoQueueRef.current?.recordExternalRequest();
+                }
+              },
               onRetry: (info) => {
-                if (sessionGenerationRef.current !== gen) return;
+                if (sessionGenerationRef.current !== gen || signal.aborted) return;
                 if (info.isRateLimited) {
                   ecoQueueRef.current?.applyCooldown(info.waitMs);
                 }
@@ -2016,7 +2616,7 @@ export const App: React.FC = () => {
                 );
               },
             });
-            if (sessionGenerationRef.current !== gen) return;
+            if (sessionGenerationRef.current !== gen || signal.aborted) return;
 
             setRateLimitNotice((prev) =>
               prev.startsWith('API 速率限制') || prev.startsWith('連線重試中')
@@ -2079,7 +2679,7 @@ export const App: React.FC = () => {
               dispatchTranslationBatch([resolvedSegment], { force: true });
             }
           } catch (err) {
-            if (sessionGenerationRef.current !== gen) return;
+            if (sessionGenerationRef.current !== gen || signal.aborted) return;
             updateSegments((prev) =>
               prev.map((s) =>
                 s.id === segmentId
@@ -2239,6 +2839,10 @@ export const App: React.FC = () => {
           targetLanguage: sessionTargetLanguageRef.current,
           customVocabulary: settingsRef.current.customVocabulary,
           signal: controller.signal,
+          onApiRequest: () => {
+            translationQueueRef.current?.recordExternalRequest();
+            ecoQueueRef.current?.recordExternalRequest();
+          },
           onChunk: (partial) => {
             if (
               sessionGenerationRef.current !== gen ||
@@ -2279,7 +2883,7 @@ export const App: React.FC = () => {
         const errText =
           err instanceof Error ? `追問失敗：${err.message}` : '追問失敗，請稍後再試。';
         const errChat = chatMessagesRef.current.map((m) =>
-          m.id === assistantId ? { ...m, content: errText } : m
+          m.id === assistantId ? { ...m, content: errText, isError: true } : m
         );
         chatMessagesRef.current = errChat;
         setChatMessages(errChat);
@@ -2296,10 +2900,37 @@ export const App: React.FC = () => {
     [persistCurrentRecord]
   );
 
+  const handleCancelQuestion = useCallback(() => {
+    const gen = sessionGenerationRef.current;
+    if (qaAbortRef.current) {
+      qaAbortRef.current.abort();
+      qaAbortRef.current = null;
+    }
+    isAskingQuestionRef.current = false;
+    setIsAskingQuestion(false);
+
+    const current = chatMessagesRef.current;
+    const last = current[current.length - 1];
+    if (last && last.role === 'assistant') {
+      if (!last.content.trim()) {
+        const trimmed = current.slice(0, -1);
+        chatMessagesRef.current = trimmed;
+        setChatMessages(trimmed);
+      } else {
+        void persistCurrentRecord({ chatMessages: current }, gen);
+      }
+    }
+    showToast('已中止追問回覆');
+  }, [persistCurrentRecord, showToast]);
+
   const buildActiveRecordObject = useCallback((): RecordingSessionRecord => {
+    const trimmedCustomTitle = customTitle.trim();
     return {
       id: sessionId,
-      title: deriveSessionTitle(segmentsRef.current, summaryMarkdown, sessionCreatedAt),
+      title:
+        trimmedCustomTitle ||
+        deriveSessionTitle(segmentsRef.current, summaryMarkdown, sessionCreatedAt),
+      ...(trimmedCustomTitle ? { customTitle: trimmedCustomTitle } : {}),
       createdAt: sessionCreatedAt,
       durationMs: elapsedMs,
       inputLanguage: sessionInputLanguage,
@@ -2309,11 +2940,14 @@ export const App: React.FC = () => {
       summaryMarkdown,
       chatMessages,
       latencyMetrics,
+      ...(sessionCostUsd > 0 ? { estimatedCostUsd: sessionCostUsd } : {}),
     };
   }, [
     chatMessages,
+    customTitle,
     elapsedMs,
     latencyMetrics,
+    sessionCostUsd,
     sessionCreatedAt,
     sessionId,
     sessionInputLanguage,
@@ -2321,6 +2955,24 @@ export const App: React.FC = () => {
     sessionTargetLanguage,
     summaryMarkdown,
   ]);
+
+  const handleSaveSessionTitle = useCallback(() => {
+    const trimmed = titleDraft.trim().slice(0, 60);
+    customTitleRef.current = trimmed;
+    setCustomTitle(trimmed);
+    setIsEditingTitle(false);
+    void persistCurrentRecord({
+      customTitle: trimmed,
+      title:
+        trimmed ||
+        deriveSessionTitle(
+          segmentsRef.current,
+          summaryMarkdownRef.current,
+          sessionCreatedAtRef.current
+        ),
+    });
+    showToast(trimmed ? '已更新標題' : '已恢復自動標題');
+  }, [persistCurrentRecord, showToast, titleDraft]);
 
   const handleSelectHistoryRecord = useCallback(
     (rec: RecordingSessionRecord) => {
@@ -2336,6 +2988,8 @@ export const App: React.FC = () => {
       retryingEcoIdsRef.current.clear();
       isDemoSessionRef.current = false;
       setIsDemoSession(false);
+      isImportingAudioRef.current = false;
+      setIsImportingAudio(false);
       sessionIdRef.current = rec.id;
       setSessionId(rec.id);
       sessionCreatedAtRef.current = rec.createdAt;
@@ -2350,6 +3004,16 @@ export const App: React.FC = () => {
       setSessionInputLanguage(recInputLang);
       sessionTargetLanguageRef.current = recTargetLang;
       setSessionTargetLanguage(recTargetLang);
+
+      const restoredCustomTitle = rec.customTitle ?? '';
+      customTitleRef.current = restoredCustomTitle;
+      setCustomTitle(restoredCustomTitle);
+      setIsEditingTitle(false);
+      setTitleDraft('');
+
+      const restoredCost = rec.estimatedCostUsd ?? 0;
+      sessionCostUsdRef.current = restoredCost;
+      setSessionCostUsd(restoredCost);
 
       const normalizedSegments = normalizeLoadedSegments(rec.segments).map((seg) =>
         seg.translationStatus === 'error' &&
@@ -2371,6 +3035,8 @@ export const App: React.FC = () => {
       isAskingQuestionRef.current = false;
       setIsAskingQuestion(false);
       elapsedMsRef.current = rec.durationMs;
+      accumulatedElapsedMsRef.current = rec.durationMs;
+      recordingStartAtRef.current = 0;
       lastRenderedSecRef.current = Math.floor(rec.durationMs / 1000);
       setElapsedMs(rec.durationMs);
       lastRenderedRmsRef.current = 0;
@@ -2389,17 +3055,29 @@ export const App: React.FC = () => {
   );
 
   const handleCopyTranscript = useCallback(async () => {
-    const text = segmentsRef.current
-      .map(
-        (s) =>
-          `[${s.formattedTime}] ${s.verbatimText}${
-            s.translatedText ? `\n${s.translatedText}` : ''
-          }`
-      )
+    const validSegments = segmentsRef.current.filter((s) => !s.audioRetryPending);
+    const text = validSegments
+      .map((s) => {
+        if (viewMode === 'verbatim') {
+          return `[${s.formattedTime}] ${s.verbatimText}`;
+        }
+        if (viewMode === 'translation') {
+          return `[${s.formattedTime}] ${s.translatedText || s.verbatimText}`;
+        }
+        return `[${s.formattedTime}] ${s.verbatimText}${
+          s.translatedText ? `\n${s.translatedText}` : ''
+        }`;
+      })
       .join('\n\n');
     const copied = await copyTextToClipboard(text);
-    showToast(copied ? '已複製雙語逐字稿' : '複製失敗，請手動選取文字複製');
-  }, [showToast]);
+    const label =
+      viewMode === 'verbatim'
+        ? '已複製原音逐字稿'
+        : viewMode === 'translation'
+        ? '已複製譯文'
+        : '已複製雙語逐字稿';
+    showToast(copied ? label : '複製失敗，請手動選取文字複製');
+  }, [showToast, viewMode]);
 
   const handleCopySummary = useCallback(async () => {
     const copied = await copyTextToClipboard(summaryMarkdownRef.current);
@@ -2488,7 +3166,7 @@ export const App: React.FC = () => {
   const handleDeleteHistoryRecord = useCallback(
     async (id: string) => {
       await deleteSessionRecord(id);
-      await refreshHistory();
+      setHistoryRecords((prev) => prev.filter((r) => r.id !== id));
       if (
         id === sessionIdRef.current &&
         (segmentsRef.current.length > 0 || Boolean(summaryMarkdownRef.current))
@@ -2496,7 +3174,7 @@ export const App: React.FC = () => {
         resetSessionWorkspace();
       }
     },
-    [refreshHistory, resetSessionWorkspace]
+    [resetSessionWorkspace]
   );
 
   const handleClearAllHistory = useCallback(async () => {
@@ -2534,6 +3212,9 @@ export const App: React.FC = () => {
   );
 
   const renderLiveTelemetryChip = () => {
+    if (phase === 'PAUSED') {
+      return <span className="telemetry-chip is-paused">已暫停</span>;
+    }
     if (statusNotice) {
       return <span className="telemetry-chip is-working">{statusNotice}</span>;
     }
@@ -2579,7 +3260,11 @@ export const App: React.FC = () => {
       <header className="top-bar">
         <div className="brand-group">
           <div className="brand-mark" aria-hidden="true">
-            <span className={`brand-dot ${isRecordingActive ? 'is-recording' : ''}`} />
+            <span
+              className={`brand-dot ${
+                phase === 'CONNECTING' || phase === 'RECORDING' ? 'is-recording' : ''
+              }`}
+            />
           </div>
           <h1 className="brand-title">FlashNote AI</h1>
         </div>
@@ -2614,8 +3299,11 @@ export const App: React.FC = () => {
             id="btn-open-history"
             type="button"
             className="icon-btn"
-            disabled={isRecordingActive}
-            onClick={() => setIsHistoryOpen(true)}
+            disabled={isRecordingActive || isImportingAudio}
+            onClick={() => {
+              setIsHistoryOpen(true);
+              void refreshHistory();
+            }}
           >
             <Clock size={15} />
             <span>紀錄 ({historyRecords.length})</span>
@@ -2625,7 +3313,7 @@ export const App: React.FC = () => {
             id="btn-open-settings"
             type="button"
             className="icon-btn has-badge"
-            disabled={isRecordingActive}
+            disabled={isRecordingActive || isImportingAudio}
             onClick={() => setIsSettingsOpen(true)}
             aria-label="開啟設定"
           >
@@ -2669,7 +3357,7 @@ export const App: React.FC = () => {
           ) : phase === 'FINALIZING' ? (
             <span className="telemetry-chip is-working">
               <Zap size={12} />
-              {(finalizingTickMs / 1000).toFixed(1)}s 收尾中
+              {statusNotice || `${(finalizingTickMs / 1000).toFixed(1)}s 收尾中`}
             </span>
           ) : null}
 
@@ -2686,6 +3374,10 @@ export const App: React.FC = () => {
                 latencyMetrics.vadSavedPercent
                   ? ` / 本地 VAD 節省 ${latencyMetrics.vadSavedPercent}% 音訊`
                   : ''
+              }${
+                sessionCostUsd > 0
+                  ? ` / 本次預估 ${formatUsd(sessionCostUsd, 'full')} USD`
+                  : ''
               }`}
             >
               <Zap size={12} />
@@ -2693,11 +3385,70 @@ export const App: React.FC = () => {
               {latencyMetrics.vadSavedPercent !== undefined &&
                 latencyMetrics.vadSavedPercent > 0 &&
                 ` · 省流 ${latencyMetrics.vadSavedPercent}%`}
+              {sessionCostUsd > 0 && ` · ${formatUsd(sessionCostUsd, 'pill')}`}
             </span>
           )}
 
           {isRecordingActive && renderLiveTelemetryChip()}
         </nav>
+      )}
+
+      {hasContent && !isRecordingActive && !isImportingAudio && (
+        <div className="session-title-bar">
+          {isEditingTitle ? (
+            <form
+              className="session-title-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveSessionTitle();
+              }}
+            >
+              <input
+                id="input-session-title"
+                type="text"
+                className="session-title-input"
+                value={titleDraft}
+                maxLength={60}
+                placeholder="輸入自訂標題（留空恢復自動標題）"
+                autoFocus
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setIsEditingTitle(false);
+                  }
+                }}
+              />
+              <button
+                id="btn-save-session-title"
+                type="submit"
+                className="session-title-btn"
+                aria-label="儲存標題"
+              >
+                <Check size={14} />
+              </button>
+            </form>
+          ) : (
+            <button
+              id="btn-edit-session-title"
+              type="button"
+              className="session-title-btn"
+              onClick={() => {
+                setTitleDraft(
+                  customTitle ||
+                    deriveSessionTitle(segments, summaryMarkdown, sessionCreatedAt)
+                );
+                setIsEditingTitle(true);
+              }}
+              title="點擊編輯筆記標題"
+            >
+              <span className="session-title-text">
+                {customTitle ||
+                  deriveSessionTitle(segments, summaryMarkdown, sessionCreatedAt)}
+              </span>
+              <Pencil size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       )}
 
       {!settings.apiKey.trim() && phase === 'IDLE' && !hasContent && (
@@ -2723,6 +3474,7 @@ export const App: React.FC = () => {
             className="alert-action-btn"
             disabled={
               isRecordingActive ||
+              isImportingAudio ||
               phase === 'FINALIZING' ||
               isSummarizing ||
               isAskingQuestion
@@ -2773,6 +3525,20 @@ export const App: React.FC = () => {
               <span className="spec-tag">同步繁體中文對照</span>
             </div>
             <button
+              id="btn-import-audio-empty"
+              type="button"
+              className="secondary-pill-btn"
+              onClick={() => {
+                const input = document.getElementById(
+                  'input-import-audio'
+                ) as HTMLInputElement | null;
+                input?.click();
+              }}
+            >
+              <Upload size={13} />
+              匯入音檔轉錄（MP3 / M4A / WAV）
+            </button>
+            <button
               id="btn-run-demo"
               type="button"
               className="secondary-pill-btn"
@@ -2784,6 +3550,7 @@ export const App: React.FC = () => {
           </div>
         ) : activeTab === 'transcript' ? (
           <BilingualTranscriptList
+            key={sessionId}
             segments={segments}
             interimText={interimText}
             phase={phase}
@@ -2800,16 +3567,24 @@ export const App: React.FC = () => {
           />
         ) : (
           <SummaryAndChatPanel
+            key={sessionId}
             summaryMarkdown={summaryMarkdown}
             isSummarizing={isSummarizing}
             canRegenerateSummary={
               segments.length > 0 && phase === 'COMPLETED' && !isDemoSession
             }
+            hasTranscript={
+              segments.some(
+                (s) => !s.audioRetryPending && s.verbatimText.trim().length > 0
+              ) || Boolean(summaryMarkdown)
+            }
             onRegenerateSummary={handleRegenerateSummary}
+            onCancelSummary={handleCancelSummary}
             onCopySummary={handleCopySummary}
             chatMessages={chatMessages}
             isAskingQuestion={isAskingQuestion}
             onAskQuestion={handleAskQuestion}
+            onCancelQuestion={handleCancelQuestion}
           />
         )}
       </main>
@@ -2825,13 +3600,18 @@ export const App: React.FC = () => {
         vadEnabled={settings.vadEnabled}
         isVadSpeaking={isVadSpeaking}
         vadSavedPercent={vadSavedPercent}
+        isImportingAudio={isImportingAudio}
         onChangeInputLanguage={handleChangeInputLanguage}
         onChangeTranscriptionMode={handleChangeTranscriptionMode}
         onToggleVadEnabled={handleToggleVadEnabled}
         onStartRecording={handleStartRecording}
         onCancelConnecting={handleCancelConnecting}
+        onPauseRecording={isDemoSession ? undefined : handlePauseRecording}
+        onResumeRecording={isDemoSession ? undefined : handleResumeRecording}
         onStopRecording={handleStopRecording}
         onNewSession={resetSessionWorkspace}
+        onImportAudioFile={handleImportAudioFile}
+        onCancelImport={handleCancelImport}
         onShareReport={handleShareReport}
         onDownloadMarkdown={handleDownloadMarkdown}
       />

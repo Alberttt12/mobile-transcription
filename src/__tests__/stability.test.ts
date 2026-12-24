@@ -639,11 +639,14 @@ describe('French (fr-FR) Input Language Support', () => {
   });
 
   it('injects French source hint in translateUtteranceFast and detects French echoes', async () => {
-    const prompts: string[] = [];
+    const systemInstructions: string[] = [];
     const mockClient = {
       models: {
-        generateContent: async (req: { contents: string }) => {
-          prompts.push(req.contents);
+        generateContent: async (req: {
+          contents: string;
+          config?: { systemInstruction?: string };
+        }) => {
+          systemInstructions.push(req.config?.systemInstruction ?? '');
           return { text: '這是法文語句的繁體中文翻譯。' };
         },
       },
@@ -659,7 +662,7 @@ describe('French (fr-FR) Input Language Support', () => {
       clientFactory: () => mockClient,
     });
 
-    expect(prompts[0]).toContain('法文 (Français)');
+    expect(systemInstructions[0]).toContain('法文 (Français)');
     expect(
       needsTranslationRepair(frenchText, frenchText, '繁體中文', 'fr-FR')
     ).toBe(true);

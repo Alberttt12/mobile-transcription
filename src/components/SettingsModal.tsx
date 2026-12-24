@@ -262,13 +262,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
             }
           >
             <option value="en-US">英文 English（en-US・鎖定英文模型偏置）</option>
+            <option value="zh-TW">中文 繁體（cmn-Hant-TW・鎖定中文模型偏置）</option>
+            <option value="zh-en">中英雙語穿插（cmn-Hant-TW + en-US）</option>
+            <option value="ja-JP">日文 日本語（ja-JP・鎖定日文模型偏置）</option>
             <option value="de-DE">德文 Deutsch（de-DE・鎖定德文模型偏置）</option>
             <option value="fr-FR">法文 Français（fr-FR・鎖定法文模型偏置）</option>
             <option value="en-de">英德雙語穿插（en-US + de-DE）</option>
             <option value="auto">自動偵測多國語言（Auto-detect）</option>
           </select>
           <p className="field-hint">
-            亦可直接於主畫面錄音鍵上方一鍵切換「英文 EN / 德文 DE / 法文 FR」。指定語言可大幅減少雜音環境下的誤判。
+            亦可直接於主畫面錄音鍵上方橫向滑動切換「英文 EN / 中文 ZH / 中+英 / 日文 JA / 德文 DE / 法文 FR」。指定語言可大幅減少雜音環境下的誤判。
           </p>
         </div>
 

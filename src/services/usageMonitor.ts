@@ -569,6 +569,9 @@ export class UsageMonitorStore {
   private cachedDateKey: string;
   private cachedSnapshot: UsageSnapshot;
   private readonly listeners = new Set<() => void>();
+  private readonly deltaListeners = new Set<
+    (delta: ApiTokenUsageDelta, costUsd: number) => void
+  >();
 
   constructor() {
     this.ledger = loadLedgerFromStorage();
@@ -596,6 +599,12 @@ export class UsageMonitorStore {
   private notifyListeners(): void {
     for (const listener of this.listeners) {
       listener();
+    }
+  }
+
+  private notifyDeltaListeners(delta: ApiTokenUsageDelta, costUsd: number): void {
+    for (const listener of this.deltaListeners) {
+      listener(delta, costUsd);
     }
   }
 
@@ -683,6 +692,19 @@ export class UsageMonitorStore {
     saveLedgerToStorage(this.ledger);
     this.rebuildSnapshot(now);
     this.notifyListeners();
+
+    const rate =
+      this.config.pricing[delta.model] ??
+      DEFAULT_MODEL_PRICING[delta.model] ??
+      getGeminiModelDefaultPricing(delta.model);
+    const deltaCostUsd = calculateModelCostUsd(
+      { inputTokens, outputTokens },
+      rate
+    );
+    this.notifyDeltaListeners(
+      { ...delta, inputTokens, outputTokens, requestDelta },
+      deltaCostUsd
+    );
   }
 
   updateMonthlyBudget(usd: number): void {
@@ -748,6 +770,15 @@ export class UsageMonitorStore {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  subscribeDelta(
+    listener: (delta: ApiTokenUsageDelta, costUsd: number) => void
+  ): () => void {
+    this.deltaListeners.add(listener);
+    return () => {
+      this.deltaListeners.delete(listener);
     };
   }
 

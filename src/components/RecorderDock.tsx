@@ -1,12 +1,15 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Download,
   Leaf,
   Mic,
+  Pause,
+  Play,
   Plus,
   Share2,
   ShieldCheck,
   Square,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -34,19 +37,27 @@ interface RecorderDockProps {
   vadEnabled: boolean;
   isVadSpeaking: boolean;
   vadSavedPercent: number;
+  isImportingAudio?: boolean;
   onChangeInputLanguage: (mode: InputLanguageMode) => void;
   onChangeTranscriptionMode: (mode: TranscriptionMode) => void;
   onToggleVadEnabled: () => void;
   onStartRecording: () => void;
   onCancelConnecting: () => void;
+  onPauseRecording?: () => void;
+  onResumeRecording?: () => void;
   onStopRecording: () => void;
   onNewSession: () => void;
+  onImportAudioFile?: (file: File) => void;
+  onCancelImport?: () => void;
   onShareReport: () => void;
   onDownloadMarkdown: () => void;
 }
 
 const INPUT_LANG_OPTIONS: Array<{ id: InputLanguageMode; label: string }> = [
   { id: 'en-US', label: '英文 EN' },
+  { id: 'zh-TW', label: '中文 ZH' },
+  { id: 'zh-en', label: '中+英' },
+  { id: 'ja-JP', label: '日文 JA' },
   { id: 'de-DE', label: '德文 DE' },
   { id: 'fr-FR', label: '法文 FR' },
   { id: 'en-de', label: '英+德' },
@@ -69,24 +80,50 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
   vadEnabled,
   isVadSpeaking,
   vadSavedPercent,
+  isImportingAudio = false,
   onChangeInputLanguage,
   onChangeTranscriptionMode,
   onToggleVadEnabled,
   onStartRecording,
   onCancelConnecting,
+  onPauseRecording,
+  onResumeRecording,
   onStopRecording,
   onNewSession,
+  onImportAudioFile,
+  onCancelImport,
   onShareReport,
   onDownloadMarkdown,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isConnecting = phase === 'CONNECTING';
   const isRecording = phase === 'RECORDING';
-  const isActive = isConnecting || isRecording;
+  const isPaused = phase === 'PAUSED';
+  const isActive = isConnecting || isRecording || isPaused;
   const isFinalizing = phase === 'FINALIZING';
   const isVadFilteringActive = transcriptionMode === 'eco' || vadEnabled;
 
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file && onImportAudioFile) {
+      onImportAudioFile(file);
+    }
+  };
+
   return (
     <footer className="recorder-dock">
+      {onImportAudioFile && (
+        <input
+          ref={fileInputRef}
+          id="input-import-audio"
+          type="file"
+          accept="audio/*,.mp3,.m4a,.wav,.webm,.ogg,.aac,.flac"
+          style={{ display: 'none' }}
+          onChange={handleFileChange}
+        />
+      )}
+
       {!isActive && (
         <div className="dock-mode-row">
           <div
@@ -161,7 +198,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
               {getInputLanguageLabel(inputLanguage)}
             </span>
           )}
-          {isActive && isVadFilteringActive && (
+          {isActive && !isPaused && isVadFilteringActive && (
             <span
               className={`wake-badge ${
                 isVadSpeaking ? 'is-vad-speaking' : 'is-vad-saving'
@@ -176,14 +213,16 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
                 : '靜音省流'}
             </span>
           )}
-          {isActive && isWakeLockActive && (
+          {isActive && !isPaused && isWakeLockActive && (
             <span className="wake-badge" title="螢幕防休眠保護已啟用">
               常亮
             </span>
           )}
         </div>
 
-        {isActive ? (
+        {isPaused ? (
+          <span className="wake-badge is-paused-badge">錄音已暫停</span>
+        ) : isActive ? (
           <div className="waveform-bars" aria-hidden="true">
             {BAR_WEIGHTS.map((w, idx) => {
               const level = Math.max(0.16, Math.min(1, audioRms * w * 1.35));
@@ -229,7 +268,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
       </div>
 
       <div className="dock-controls-row">
-        {!isActive && hasContent && (
+        {!isActive && hasContent && !isImportingAudio && (
           <button
             id="btn-new-session"
             type="button"
@@ -239,6 +278,19 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
             title="開新錄音"
           >
             <Plus size={18} />
+          </button>
+        )}
+
+        {!isActive && !isFinalizing && !hasContent && onImportAudioFile && (
+          <button
+            id="btn-import-audio"
+            type="button"
+            className="dock-side-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="匯入音檔轉錄（MP3 / M4A / WAV）"
+            aria-label="匯入音檔轉錄"
+          >
+            <Upload size={17} />
           </button>
         )}
 
@@ -263,16 +315,78 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
               <span>取消</span>
             </button>
           </>
+        ) : isPaused ? (
+          <>
+            {onResumeRecording && (
+              <button
+                id="btn-resume-recording"
+                type="button"
+                className="primary-rec-btn is-resume"
+                onClick={onResumeRecording}
+              >
+                <Play size={17} fill="currentColor" />
+                <span>繼續錄音</span>
+              </button>
+            )}
+            <button
+              id="btn-stop-recording"
+              type="button"
+              className="dock-side-btn"
+              onClick={onStopRecording}
+              title="結束錄音並產出總結"
+            >
+              <Square size={15} fill="currentColor" />
+              <span>結束並總結</span>
+            </button>
+          </>
         ) : isRecording ? (
-          <button
-            id="btn-stop-recording"
-            type="button"
-            className="primary-rec-btn is-stopping"
-            onClick={onStopRecording}
-          >
-            <Square size={17} fill="currentColor" />
-            <span>停止並極速總結</span>
-          </button>
+          <>
+            {onPauseRecording && (
+              <button
+                id="btn-pause-recording"
+                type="button"
+                className="dock-side-btn"
+                onClick={onPauseRecording}
+                title="暫停錄音"
+                aria-label="暫停錄音"
+              >
+                <Pause size={17} fill="currentColor" />
+                <span>暫停</span>
+              </button>
+            )}
+            <button
+              id="btn-stop-recording"
+              type="button"
+              className="primary-rec-btn is-stopping"
+              onClick={onStopRecording}
+            >
+              <Square size={17} fill="currentColor" />
+              <span>停止並極速總結</span>
+            </button>
+          </>
+        ) : isImportingAudio ? (
+          <>
+            <button
+              id="btn-importing-status"
+              type="button"
+              className="primary-rec-btn is-stopping"
+              disabled
+            >
+              <span>匯入音檔轉錄中⋯</span>
+            </button>
+            {onCancelImport && (
+              <button
+                id="btn-cancel-import"
+                type="button"
+                className="dock-side-btn"
+                onClick={onCancelImport}
+                title="取消匯入轉錄"
+              >
+                <X size={16} />
+                <span>取消</span>
+              </button>
+            )}
+          </>
         ) : (
           <button
             id="btn-start-recording"
@@ -294,7 +408,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
           </button>
         )}
 
-        {!isActive && hasContent && (
+        {!isActive && hasContent && !isImportingAudio && (
           <>
             <button
               id="btn-share-report"

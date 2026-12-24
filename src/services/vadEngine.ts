@@ -9,6 +9,8 @@ export interface VadStats {
   isSpeaking: boolean;
 }
 
+const MAX_NOISE_FLOOR_RMS = 0.085;
+
 class AdaptiveThresholdTracker {
   private readonly minOnsetRms: number;
   private noiseFloorRms = 0.01;
@@ -20,7 +22,7 @@ class AdaptiveThresholdTracker {
   }
 
   get onsetThreshold(): number {
-    return Math.max(this.minOnsetRms, Math.min(0.068, this.noiseFloorRms * 2.15));
+    return Math.max(this.minOnsetRms, Math.min(0.18, this.noiseFloorRms * 2.15));
   }
 
   get sustainThreshold(): number {
@@ -30,13 +32,13 @@ class AdaptiveThresholdTracker {
   updateAmbientFloor(rms: number): void {
     if (rms < this.noiseFloorRms) {
       const updated = this.noiseFloorRms * 0.88 + rms * 0.12;
-      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
     } else if (rms < this.sustainThreshold) {
       const updated = this.noiseFloorRms * 0.98 + rms * 0.02;
-      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
     } else if (rms < this.onsetThreshold) {
       const updated = this.noiseFloorRms * 0.992 + rms * 0.008;
-      this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
     }
   }
 
@@ -48,11 +50,11 @@ class AdaptiveThresholdTracker {
     if (this.speakingWindowFrames >= 30) {
       if (
         this.speakingWindowMinRms > this.noiseFloorRms * 1.05 &&
-        this.speakingWindowMinRms < 0.055
+        this.speakingWindowMinRms < 0.14
       ) {
         const updated =
           this.noiseFloorRms * 0.65 + this.speakingWindowMinRms * 0.35;
-        this.noiseFloorRms = Math.max(0.004, Math.min(0.028, updated));
+        this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
       }
       this.speakingWindowFrames = 0;
       this.speakingWindowMinRms = Infinity;
@@ -200,6 +202,18 @@ export class LiveVadStreamGate {
       savedPercent: this.getSavedPercent(),
       isSpeaking: this.isSpeaking,
     };
+  }
+
+  /**
+   * Clears transient buffers and speaking state during manual pause while keeping
+   * cumulative VAD savings counters and adapted noise floor intact.
+   */
+  pause(): void {
+    this.preRollBuffer = [];
+    this.recentHangoverBuffer = [];
+    this.isSpeaking = false;
+    this.trailingSilenceChunks = 0;
+    this.tracker.resetSpeakingWindow();
   }
 
   reset(): void {

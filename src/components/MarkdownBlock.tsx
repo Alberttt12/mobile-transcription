@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 
 interface MarkdownBlockProps {
   markdown: string;
@@ -256,10 +256,15 @@ function buildMarkdownElements(markdown: string): React.ReactNode[] {
  * headings (#..####), blockquotes, horizontal rules, ordered/unordered lists
  * (including nested sub-items), tables, and inline emphasis/code.
  */
-export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ markdown }) => {
-  if (!markdown || !markdown.trim()) {
+export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(({ markdown }) => {
+  const elements = useMemo(
+    () => (markdown && markdown.trim() ? buildMarkdownElements(markdown) : null),
+    [markdown]
+  );
+
+  if (!elements) {
     return null;
   }
 
-  return <div className="md-prose">{buildMarkdownElements(markdown)}</div>;
-};
+  return <div className="md-prose">{elements}</div>;
+});

@@ -459,6 +459,7 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini Helium Summary &
     expect(generateCalls).toHaveLength(1);
     expect(generateCalls[0].model).toBe('gemini-3.5-flash-lite');
     expect(generateCalls[0].config).toEqual({
+      systemInstruction: expect.any(String),
       thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
     });
 
@@ -482,6 +483,7 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini Helium Summary &
     expect(summaryChunks).toHaveLength(2);
     expect(streamCalls[0].model).toBe('gemini-helium');
     expect(streamCalls[0].config).toEqual({
+      systemInstruction: expect.any(String),
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
 
@@ -508,6 +510,7 @@ describe('Split Model Routing (Flash-Lite Translation vs Gemini Helium Summary &
     expect(qaChunks).toHaveLength(2);
     expect(streamCalls[1].model).toBe('gemini-helium');
     expect(streamCalls[1].config).toEqual({
+      systemInstruction: expect.any(String),
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
   });

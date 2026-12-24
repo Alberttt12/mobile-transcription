@@ -252,12 +252,15 @@ export class MobileAudioCapture {
 
   private recentPcmChunks: Int16Array[] = [];
   private peakRms = 0;
+  private fallbackBufferingEnabled = true;
+  private isPaused = false;
 
   private readonly handleVisibilityChange = async () => {
     if (
       document.visibilityState !== 'visible' ||
       this.aborted ||
-      !this.isCapturing
+      !this.isCapturing ||
+      this.isPaused
     ) {
       return;
     }
@@ -296,10 +299,12 @@ export class MobileAudioCapture {
   ): Promise<void> {
     this.aborted = false;
     this.wasInterrupted = false;
+    this.isPaused = false;
     this.onWakeLockChange = onWakeLockChange;
     this.onInterruption = options?.onInterruption;
     this.recentPcmChunks = [];
     this.peakRms = 0;
+    this.fallbackBufferingEnabled = true;
 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('目前瀏覽器不支援麥克風錄音（請確認使用 HTTPS 網址開啟）。');
@@ -326,7 +331,7 @@ export class MobileAudioCapture {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: true,
+          echoCancellation: false,
           noiseSuppression: true,
           autoGainControl: true,
         },
@@ -359,7 +364,7 @@ export class MobileAudioCapture {
 
     if (typeof audioCtx.addEventListener === 'function') {
       const handleStateChange = () => {
-        if (!this.isCapturing || this.aborted) return;
+        if (!this.isCapturing || this.aborted || this.isPaused) return;
         const state = audioCtx.state as string;
         if (state === 'suspended' || state === 'interrupted') {
           this.wasInterrupted = true;
@@ -403,14 +408,16 @@ export class MobileAudioCapture {
     this.silentGainNode.connect(audioCtx.destination);
 
     const recordPcmFrame = (pcm16: Int16Array, rms: number) => {
-      if (!this.isCapturing || this.aborted || pcm16.length === 0) return;
-      if (rms > this.peakRms) {
-        this.peakRms = rms;
+      if (!this.isCapturing || this.aborted || this.isPaused || pcm16.length === 0) return;
+      if (this.fallbackBufferingEnabled) {
+        if (rms > this.peakRms) {
+          this.peakRms = rms;
+        }
+        if (this.recentPcmChunks.length >= MAX_FALLBACK_PCM_CHUNKS) {
+          this.recentPcmChunks.shift();
+        }
+        this.recentPcmChunks.push(pcm16);
       }
-      if (this.recentPcmChunks.length >= MAX_FALLBACK_PCM_CHUNKS) {
-        this.recentPcmChunks.shift();
-      }
-      this.recentPcmChunks.push(pcm16);
       onChunk(createLazyPcmChunk(pcm16, rms));
     };
 
@@ -502,6 +509,50 @@ export class MobileAudioCapture {
     this.peakRms = 0;
   }
 
+  /**
+   * Stops retaining PCM chunks for short-clip fallback and releases buffered audio immediately.
+   */
+  disableFallbackBuffering(): void {
+    this.fallbackBufferingEnabled = false;
+    this.clearFallbackBuffer();
+  }
+
+  /**
+   * Temporarily suspends microphone capture and AudioContext without closing the live pipeline.
+   */
+  async pause(): Promise<void> {
+    if (!this.isCapturing || this.aborted || this.isPaused) return;
+    this.isPaused = true;
+    this.wasInterrupted = false;
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        track.enabled = false;
+      }
+    }
+    if (this.audioCtx && typeof this.audioCtx.suspend === 'function') {
+      await this.audioCtx.suspend().catch(() => {});
+    }
+  }
+
+  /**
+   * Resumes microphone capture and AudioContext after a manual pause.
+   */
+  async resume(): Promise<void> {
+    if (!this.isCapturing || this.aborted || !this.isPaused) return;
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        track.enabled = true;
+      }
+    }
+    if (this.audioCtx && typeof this.audioCtx.resume === 'function') {
+      await this.audioCtx.resume().catch(() => {});
+    }
+    this.isPaused = false;
+    if (!this.wakeLock) {
+      await this.acquireWakeLock();
+    }
+  }
+
   private async acquireWakeLock(): Promise<void> {
     try {
       if ('wakeLock' in navigator && navigator.wakeLock) {
@@ -529,6 +580,7 @@ export class MobileAudioCapture {
   async stop(): Promise<void> {
     this.aborted = true;
     this.isCapturing = false;
+    this.isPaused = false;
     this.wasInterrupted = false;
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Copy, RefreshCw } from 'lucide-react';
+import { ArrowDown, Copy, RefreshCw, Search, X } from 'lucide-react';
 import { FAST_TEXT_MODEL, getGeminiModelDisplayName } from '../config/geminiConfig';
 import type {
   RecorderPhase,
@@ -27,16 +27,39 @@ interface BilingualTranscriptListProps {
 
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 96;
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightSearchMatches(text: string, query: string): React.ReactNode {
+  const trimmed = query.trim();
+  if (!trimmed) return text;
+  const regex = new RegExp(`(${escapeRegExp(trimmed)})`, 'gi');
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  const lowerQuery = trimmed.toLowerCase();
+  return parts.map((part, idx) =>
+    part.toLowerCase() === lowerQuery ? (
+      <mark key={idx} className="search-highlight">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
 interface TranscriptSegmentCardProps {
   seg: TranscriptSegment;
   viewMode: TranscriptViewMode;
   targetLanguage: TargetLanguage;
   isCompleted: boolean;
+  searchQuery: string;
   onRetryTranslation: (segmentId: string) => void;
 }
 
 const TranscriptSegmentCard = React.memo<TranscriptSegmentCardProps>(
-  ({ seg, viewMode, targetLanguage, isCompleted, onRetryTranslation }) => (
+  ({ seg, viewMode, targetLanguage, isCompleted, searchQuery, onRetryTranslation }) => (
     <article className="segment-card">
       <div className="segment-meta">
         <span>[{seg.formattedTime}]</span>
@@ -64,7 +87,9 @@ const TranscriptSegmentCard = React.memo<TranscriptSegmentCardProps>(
       ) : (
         <>
           {viewMode !== 'translation' && (
-            <p className="segment-verbatim">{seg.verbatimText}</p>
+            <p className="segment-verbatim">
+              {highlightSearchMatches(seg.verbatimText, searchQuery)}
+            </p>
           )}
 
           {viewMode !== 'verbatim' && (
@@ -74,7 +99,7 @@ const TranscriptSegmentCard = React.memo<TranscriptSegmentCardProps>(
               }`}
             >
               {seg.translationStatus === 'done' && seg.translatedText ? (
-                seg.translatedText
+                highlightSearchMatches(seg.translatedText, searchQuery)
               ) : seg.translationStatus === 'retrying' ? (
                 <span
                   className="translation-pending"
@@ -155,11 +180,24 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = R
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
-  const isLive = phase === 'CONNECTING' || phase === 'RECORDING';
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const isLive =
+    phase === 'CONNECTING' || phase === 'RECORDING' || phase === 'PAUSED';
   const failedCount = useMemo(
     () => segments.filter((s) => s.translationStatus === 'error').length,
     [segments]
   );
+
+  const normalizedQuery = isSearchOpen ? searchQuery.trim().toLowerCase() : '';
+  const displayedSegments = useMemo(() => {
+    if (!normalizedQuery) return segments;
+    return segments.filter(
+      (s) =>
+        s.verbatimText.toLowerCase().includes(normalizedQuery) ||
+        s.translatedText.toLowerCase().includes(normalizedQuery)
+    );
+  }, [segments, normalizedQuery]);
 
   useEffect(() => {
     const scroller = sectionRef.current?.closest('.workspace-body');
@@ -180,10 +218,15 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = R
   }, []);
 
   useEffect(() => {
-    if (isLive && isNearBottomRef.current && bottomRef.current) {
-      bottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (
+      isLive &&
+      !isSearchOpen &&
+      isNearBottomRef.current &&
+      bottomRef.current
+    ) {
+      bottomRef.current.scrollIntoView({ behavior: 'auto', block: 'nearest' });
     }
-  }, [segments.length, interimText, isLive, pendingEcoUtterances]);
+  }, [segments.length, interimText, isLive, isSearchOpen, pendingEcoUtterances]);
 
   const handleScrollToLatest = () => {
     isNearBottomRef.current = true;
@@ -192,6 +235,14 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = R
   };
 
   const renderLiveStatusCard = () => {
+    if (phase === 'PAUSED') {
+      return (
+        <span style={{ color: 'var(--signal-amber)', fontSize: '0.86rem' }}>
+          錄音已暫停，點擊下方「繼續錄音」即可接續轉錄，或按「結束並總結」產出摘要。
+        </span>
+      );
+    }
+
     if (transcriptionMode === 'eco') {
       if (isVadSpeaking) {
         return (
@@ -308,6 +359,32 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = R
 
           {segments.length > 0 && (
             <button
+              id="btn-toggle-transcript-search"
+              type="button"
+              className="icon-btn"
+              style={{
+                height: '32px',
+                minWidth: '32px',
+                padding: '0 0.5rem',
+                fontSize: '0.76rem',
+                color: isSearchOpen ? 'var(--signal-fast)' : undefined,
+                borderColor: isSearchOpen ? 'hsla(158, 74%, 46%, 0.4)' : undefined,
+              }}
+              onClick={() => {
+                setIsSearchOpen((prev) => {
+                  if (prev) setSearchQuery('');
+                  return !prev;
+                });
+              }}
+              aria-label="搜尋本篇逐字稿"
+              title="搜尋本篇逐字稿"
+            >
+              <Search size={13} />
+            </button>
+          )}
+
+          {segments.length > 0 && (
+            <button
               id="btn-copy-transcript"
               type="button"
               className="icon-btn"
@@ -321,17 +398,56 @@ export const BilingualTranscriptList: React.FC<BilingualTranscriptListProps> = R
         </div>
       </div>
 
-      <div className="transcript-stream">
-        {segments.map((seg) => (
-          <TranscriptSegmentCard
-            key={seg.id}
-            seg={seg}
-            viewMode={viewMode}
-            targetLanguage={targetLanguage}
-            isCompleted={phase === 'COMPLETED'}
-            onRetryTranslation={onRetryTranslation}
+      {isSearchOpen && segments.length > 0 && (
+        <div className="transcript-search-row">
+          <Search size={14} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} />
+          <input
+            id="input-transcript-search"
+            type="search"
+            className="qa-input"
+            placeholder="搜尋本篇原文或譯文關鍵字⋯"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            autoFocus
           />
-        ))}
+          {normalizedQuery && (
+            <span className="search-match-count">
+              符合 {displayedSegments.length} / {segments.length} 段
+            </span>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ height: '28px', minWidth: '28px', padding: 0 }}
+            onClick={() => {
+              setSearchQuery('');
+              setIsSearchOpen(false);
+            }}
+            aria-label="關閉搜尋"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      <div className="transcript-stream">
+        {normalizedQuery && displayedSegments.length === 0 ? (
+          <p style={{ color: 'var(--ink-muted)', fontSize: '0.86rem', textAlign: 'center', padding: '1.25rem 0' }}>
+            找不到符合「{searchQuery.trim()}」的段落。
+          </p>
+        ) : (
+          displayedSegments.map((seg) => (
+            <TranscriptSegmentCard
+              key={seg.id}
+              seg={seg}
+              viewMode={viewMode}
+              targetLanguage={targetLanguage}
+              isCompleted={phase === 'COMPLETED'}
+              searchQuery={isSearchOpen ? searchQuery : ''}
+              onRetryTranslation={onRetryTranslation}
+            />
+          ))
+        )}
 
         {isLive && (
           <div className="interim-card" aria-live="polite">

@@ -2,6 +2,7 @@ export type RecorderPhase =
   | 'IDLE'
   | 'CONNECTING'
   | 'RECORDING'
+  | 'PAUSED'
   | 'FINALIZING'
   | 'COMPLETED';
 
@@ -9,7 +10,30 @@ export type TranscriptViewMode = 'bilingual' | 'translation' | 'verbatim';
 
 export type TargetLanguage = '繁體中文' | 'English' | '日本語' | '한국어';
 
-export type InputLanguageMode = 'en-US' | 'de-DE' | 'fr-FR' | 'en-de' | 'auto';
+export type InputLanguageMode =
+  | 'en-US'
+  | 'zh-TW'
+  | 'zh-en'
+  | 'ja-JP'
+  | 'de-DE'
+  | 'fr-FR'
+  | 'en-de'
+  | 'auto';
+
+export function isValidInputLanguageMode(
+  value: unknown
+): value is InputLanguageMode {
+  return (
+    value === 'en-US' ||
+    value === 'zh-TW' ||
+    value === 'zh-en' ||
+    value === 'ja-JP' ||
+    value === 'de-DE' ||
+    value === 'fr-FR' ||
+    value === 'en-de' ||
+    value === 'auto'
+  );
+}
 
 export type TranscriptionMode = 'live' | 'eco';
 
@@ -31,6 +55,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
+  isError?: boolean;
 }
 
 export interface LatencyMetrics {
@@ -42,6 +67,7 @@ export interface LatencyMetrics {
 export interface RecordingSessionRecord {
   id: string;
   title: string;
+  customTitle?: string;
   createdAt: number;
   durationMs: number;
   inputLanguage?: InputLanguageMode;
@@ -51,6 +77,7 @@ export interface RecordingSessionRecord {
   summaryMarkdown: string;
   chatMessages: ChatMessage[];
   latencyMetrics?: LatencyMetrics;
+  estimatedCostUsd?: number;
 }
 
 export type ApiRateTier = 'auto' | 'paid';
@@ -69,6 +96,12 @@ export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {
   switch (mode) {
     case 'en-US':
       return ['en-US'];
+    case 'zh-TW':
+      return ['cmn-Hant-TW'];
+    case 'zh-en':
+      return ['cmn-Hant-TW', 'en-US'];
+    case 'ja-JP':
+      return ['ja-JP'];
     case 'de-DE':
       return ['de-DE'];
     case 'fr-FR':
@@ -85,6 +118,12 @@ export function getInputLanguageLabel(mode: InputLanguageMode): string {
   switch (mode) {
     case 'en-US':
       return '英文 (EN)';
+    case 'zh-TW':
+      return '中文 (ZH)';
+    case 'zh-en':
+      return '中＋英';
+    case 'ja-JP':
+      return '日文 (JA)';
     case 'de-DE':
       return '德文 (DE)';
     case 'fr-FR':

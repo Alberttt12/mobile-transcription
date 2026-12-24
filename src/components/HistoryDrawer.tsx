@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Search, Trash2, X } from 'lucide-react';
+import { formatUsd } from '../services/usageMonitor';
 import type { RecordingSessionRecord } from '../types/recording';
 import { formatElapsedTimestamp } from '../utils/pcmUtils';
 
@@ -172,6 +173,9 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = React.memo(({
                         <span style={{ color: 'var(--signal-fast)' }}>
                           ⚡ {(rec.latencyMetrics.stopToCompleteMs / 1000).toFixed(1)}s
                         </span>
+                      )}
+                      {rec.estimatedCostUsd !== undefined && rec.estimatedCostUsd > 0 && (
+                        <span>~{formatUsd(rec.estimatedCostUsd, 'pill')}</span>
                       )}
                     </div>
                   </button>

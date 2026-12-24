@@ -1,9 +1,10 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { DEFAULT_ENV_GEMINI_API_KEY } from '../config/geminiConfig';
-import type {
-  AppSettings,
-  RecordingSessionRecord,
-  TranscriptSegment,
+import {
+  isValidInputLanguageMode,
+  type AppSettings,
+  type RecordingSessionRecord,
+  type TranscriptSegment,
 } from '../types/recording';
 
 const DB_NAME = 'flashnote-gemini-db';
@@ -90,14 +91,9 @@ export function loadAppSettings(): AppSettings {
       return { ...DEFAULT_SETTINGS };
     }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const validInputLang =
-      parsed.inputLanguage === 'en-US' ||
-      parsed.inputLanguage === 'de-DE' ||
-      parsed.inputLanguage === 'fr-FR' ||
-      parsed.inputLanguage === 'en-de' ||
-      parsed.inputLanguage === 'auto'
-        ? parsed.inputLanguage
-        : 'en-US';
+    const validInputLang = isValidInputLanguageMode(parsed.inputLanguage)
+      ? parsed.inputLanguage
+      : 'en-US';
     const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
     const validRateTier = parsed.apiRateTier === 'paid' ? 'paid' : 'auto';
 

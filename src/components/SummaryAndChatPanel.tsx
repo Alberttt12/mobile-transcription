@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Copy, MessageSquareText, RefreshCw, Send, Sparkles } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Copy, MessageSquareText, RefreshCw, Send, Sparkles, Square } from 'lucide-react';
 import {
   SUMMARY_AND_QA_MODEL,
   getGeminiModelDisplayName,
@@ -7,33 +7,55 @@ import {
 import type { ChatMessage } from '../types/recording';
 import { MarkdownBlock } from './MarkdownBlock';
 
+const QUICK_FOLLOWUP_CHIPS: ReadonlyArray<{ id: string; label: string; prompt: string }> = [
+  { id: 'todos', label: '列出待辦事項', prompt: '請條列這段錄音提到的所有待辦事項、負責人與下一步行動。' },
+  { id: 'decisions', label: '整理重要決議', prompt: '請整理這段錄音中的核心結論、決議與達成共識的事項。' },
+  { id: 'numbers', label: '提取數字與時程', prompt: '請提取這段錄音中提到的所有關鍵數字、預算金額、指標與時間期限。' },
+  { id: 'eli5', label: '白話重講重點', prompt: '請用最簡單易懂的白話，3～5 句話重新說明這段內容的核心重點。' },
+];
+
 interface SummaryAndChatPanelProps {
   summaryMarkdown: string;
   isSummarizing: boolean;
   canRegenerateSummary: boolean;
+  hasTranscript?: boolean;
   onRegenerateSummary: () => void;
+  onCancelSummary?: () => void;
   onCopySummary: () => void;
   chatMessages: ChatMessage[];
   isAskingQuestion: boolean;
   onAskQuestion: (question: string) => void;
+  onCancelQuestion?: () => void;
 }
 
 export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = React.memo(({
   summaryMarkdown,
   isSummarizing,
   canRegenerateSummary,
+  hasTranscript = true,
   onRegenerateSummary,
+  onCancelSummary,
   onCopySummary,
   chatMessages,
   isAskingQuestion,
   onAskQuestion,
+  onCancelQuestion,
 }) => {
   const [questionInput, setQuestionInput] = useState('');
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const prevChatCountRef = useRef(chatMessages.length);
+
+  useEffect(() => {
+    if (chatMessages.length > prevChatCountRef.current && chatEndRef.current) {
+      chatEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    prevChatCountRef.current = chatMessages.length;
+  }, [chatMessages.length]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = questionInput.trim();
-    if (!trimmed || isAskingQuestion) return;
+    if (!trimmed || isAskingQuestion || !hasTranscript) return;
     setQuestionInput('');
     onAskQuestion(trimmed);
   };
@@ -47,6 +69,24 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = React.mem
         </div>
 
         <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+          {isSummarizing && onCancelSummary && (
+            <button
+              id="btn-cancel-summary"
+              type="button"
+              className="icon-btn"
+              style={{
+                height: '32px',
+                fontSize: '0.76rem',
+                color: 'var(--signal-amber)',
+                borderColor: 'hsla(38, 92%, 56%, 0.4)',
+              }}
+              onClick={onCancelSummary}
+            >
+              <Square size={11} fill="currentColor" />
+              停止產出
+            </button>
+          )}
+
           {canRegenerateSummary && (
             <button
               id="btn-regenerate-summary"
@@ -117,7 +157,7 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = React.mem
                 key={msg.id}
                 className={`chat-bubble ${
                   msg.role === 'user' ? 'is-user' : 'is-assistant'
-                }`}
+                } ${msg.isError ? 'is-error' : ''}`}
               >
                 {msg.role === 'assistant' ? (
                   <MarkdownBlock markdown={msg.content || '思考中⋯'} />
@@ -126,28 +166,65 @@ export const SummaryAndChatPanel: React.FC<SummaryAndChatPanelProps> = React.mem
                 )}
               </div>
             ))}
+            <div ref={chatEndRef} />
           </div>
         )}
+
+        <div className="qa-quick-chips" role="group" aria-label="快捷追問">
+          {QUICK_FOLLOWUP_CHIPS.map((chip) => (
+            <button
+              key={chip.id}
+              id={`btn-quick-qa-${chip.id}`}
+              type="button"
+              className="qa-chip-btn"
+              disabled={!hasTranscript || isAskingQuestion}
+              onClick={() => onAskQuestion(chip.prompt)}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
 
         <form className="qa-input-row" onSubmit={handleSubmit}>
           <input
             id="input-followup-question"
             type="text"
             className="qa-input"
-            placeholder="輸入問題追問錄音內容（例如：預算數字是多少？）"
+            placeholder={
+              hasTranscript
+                ? '輸入問題追問錄音內容（例如：預算數字是多少？）'
+                : '尚無逐字稿可供追問'
+            }
             value={questionInput}
             onChange={(e) => setQuestionInput(e.target.value)}
-            disabled={isAskingQuestion}
+            disabled={!hasTranscript || isAskingQuestion}
           />
-          <button
-            id="btn-send-followup"
-            type="submit"
-            className="qa-send-btn"
-            disabled={!questionInput.trim() || isAskingQuestion}
-            aria-label="送出追問"
-          >
-            <Send size={15} />
-          </button>
+          {isAskingQuestion && onCancelQuestion ? (
+            <button
+              id="btn-cancel-followup"
+              type="button"
+              className="qa-send-btn"
+              style={{
+                backgroundColor: 'var(--signal-amber)',
+                color: 'var(--bg-base)',
+              }}
+              onClick={onCancelQuestion}
+              aria-label="停止回覆"
+              title="停止回覆"
+            >
+              <Square size={13} fill="currentColor" />
+            </button>
+          ) : (
+            <button
+              id="btn-send-followup"
+              type="submit"
+              className="qa-send-btn"
+              disabled={!hasTranscript || !questionInput.trim() || isAskingQuestion}
+              aria-label="送出追問"
+            >
+              <Send size={15} />
+            </button>
+          )}
         </form>
       </div>
     </section>

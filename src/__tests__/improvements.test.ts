@@ -498,14 +498,19 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
     expect(buildSummaryPrompt('日本語')).toContain('自然な日本語');
     expect(buildSummaryPrompt('한국어')).toContain('한국어');
 
-    // customVocabulary injected in translateUtteranceFast
-    const capturedTransPrompts: string[] = [];
+    // customVocabulary injected in translateUtteranceFast systemInstruction
+    const capturedTransSystem: string[] = [];
     const vocabClient = {
       models: {
-        generateContent: vi.fn(async (req: { contents: string }) => {
-          capturedTransPrompts.push(req.contents);
-          return { text: '我們部署在 Kubernetes 上。' };
-        }),
+        generateContent: vi.fn(
+          async (req: {
+            contents: string;
+            config?: { systemInstruction?: string };
+          }) => {
+            capturedTransSystem.push(req.config?.systemInstruction ?? '');
+            return { text: '我們部署在 Kubernetes 上。' };
+          }
+        ),
       },
     } as unknown as GoogleGenAI;
     await translateUtteranceFast({
@@ -516,7 +521,7 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
       recentContext: [],
       clientFactory: () => vocabClient,
     });
-    expect(capturedTransPrompts[0]).toContain('Kubernetes, FlashNote');
+    expect(capturedTransSystem[0]).toContain('Kubernetes, FlashNote');
 
     // Repair heuristics: single German word flagged, short uppercase code exempted, German->English echo flagged
     expect(
@@ -541,15 +546,22 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
 
     // streamFollowUpAnswer uses targetLanguage, excludes audioRetryPending, and avoids | 譯文: duplication
     const capturedQaPrompts: string[] = [];
+    const capturedQaSystem: string[] = [];
     const qaClient = {
       models: {
-        generateContentStream: vi.fn(async (req: { contents: string }) => {
-          capturedQaPrompts.push(req.contents);
-          async function* gen() {
-            yield { text: 'Grounded answer in English' };
+        generateContentStream: vi.fn(
+          async (req: {
+            contents: string;
+            config?: { systemInstruction?: string };
+          }) => {
+            capturedQaPrompts.push(req.contents);
+            capturedQaSystem.push(req.config?.systemInstruction ?? '');
+            async function* gen() {
+              yield { text: 'Grounded answer in English' };
+            }
+            return gen();
           }
-          return gen();
-        }),
+        ),
       },
     } as unknown as GoogleGenAI;
 
@@ -582,7 +594,7 @@ describe('Sections 2 & 3 Comprehensive Improvements', () => {
       clientFactory: () => qaClient,
     });
 
-    expect(capturedQaPrompts[0]).toContain('請以「English」');
+    expect(capturedQaSystem[0]).toContain('請以「English」');
     expect(capturedQaPrompts[0]).toContain('Actual recorded utterance');
     expect(capturedQaPrompts[0]).not.toContain('此段語音轉錄失敗');
     expect(capturedQaPrompts[0]).not.toContain('| 譯文:');

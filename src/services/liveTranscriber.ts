@@ -22,6 +22,7 @@ export interface LiveTranscriberCallbacks {
     utteranceStartAtMs?: number
   ) => void;
   onStatusNotice?: (notice: string) => void;
+  onReconnected?: () => void;
   onUsage?: (delta: ApiTokenUsageDelta) => void;
   onError: (err: Error) => void;
 }
@@ -35,6 +36,8 @@ export interface LiveTranscriberOptions {
   clientFactory?: (apiKey: string) => GoogleGenAI;
   /** Override 9m15s proactive socket rotation interval for testing */
   rotateIntervalMs?: number;
+  /** Soft natural-boundary rotation window before rotateIntervalMs (default: 35s when interval >= 120s) */
+  rotateSoftWindowMs?: number;
   /** Override final flush max wait timeout (ms) for testing */
   finalFlushMaxWaitMs?: number;
   /** Soft punctuation cadence flush threshold (ms, default: 10000) */
@@ -232,8 +235,9 @@ const DEFAULT_SOFT_BREATH_FLUSH_MS = 14_000;
 const DEFAULT_HARD_UTTERANCE_FLUSH_MS = 20_000;
 const DEFAULT_CADENCE_HOLD_MS = 150;
 const DEFAULT_CADENCE_COOLDOWN_MS = 5_000;
-const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
+const DEFAULT_ROTATE_SOFT_WINDOW_MS = 35_000;
 const MAX_PENDING_ROTATION_CHUNKS = 150;
 const SENTENCE_END_REGEX = /[.!?。？！]["'”’」』]?\s*$/;
 const NON_SPEECH_HALLUCINATION_RE =
@@ -245,6 +249,7 @@ export class GeminiLiveTranscriber {
   private readonly customVocabulary: string[];
   private readonly callbacks: LiveTranscriberCallbacks;
   private readonly rotateIntervalMs: number;
+  private readonly rotateSoftWindowMs: number;
   private readonly finalFlushMaxWaitMs: number;
   private readonly softPunctuationFlushMs: number;
   private readonly softBreathFlushMs: number;
@@ -258,6 +263,8 @@ export class GeminiLiveTranscriber {
   private activeUsageTracker: LiveSocketUsageTracker | null = null;
   private isActiveSetupComplete = false;
   private isStopping = false;
+  private isPaused = false;
+  private needsReconnectOnResume = false;
   private isRotating = false;
   private hasUnflushedAudio = false;
   private latestInterimText = '';
@@ -265,7 +272,9 @@ export class GeminiLiveTranscriber {
   private retiringInterimText = '';
   private retiringUtteranceStartAtMs: number | null = null;
   private retiringSessionFinalized = false;
+  private rotationSoftTimer: ReturnType<typeof setTimeout> | null = null;
   private rotationTimer: ReturnType<typeof setTimeout> | null = null;
+  private isRotationPending = false;
   private pendingRotationChunks: string[] = [];
 
   private utteranceStartAtMs: number | null = null;
@@ -295,6 +304,12 @@ export class GeminiLiveTranscriber {
       .slice(0, MAX_CUSTOM_VOCABULARY_TERMS);
     this.callbacks = options.callbacks;
     this.rotateIntervalMs = options.rotateIntervalMs ?? DEFAULT_ROTATE_INTERVAL_MS;
+    this.rotateSoftWindowMs =
+      options.rotateSoftWindowMs !== undefined
+        ? Math.max(0, options.rotateSoftWindowMs)
+        : this.rotateIntervalMs >= 120_000
+        ? DEFAULT_ROTATE_SOFT_WINDOW_MS
+        : 0;
     this.finalFlushMaxWaitMs =
       options.finalFlushMaxWaitMs ?? DEFAULT_FINAL_FLUSH_MAX_WAIT_MS;
     this.softPunctuationFlushMs =
@@ -323,6 +338,8 @@ export class GeminiLiveTranscriber {
    */
   async connect(): Promise<void> {
     this.isStopping = false;
+    this.isPaused = false;
+    this.needsReconnectOnResume = false;
     let opened: { session: Session; usageTracker: LiveSocketUsageTracker };
     try {
       opened = await this.openConfiguredSession();
@@ -483,7 +500,11 @@ export class GeminiLiveTranscriber {
                   return;
                 }
                 if (!this.isStopping && this.activeSession === openedSession) {
-                  this.callbacks.onError(new Error(message));
+                  if (this.isPaused) {
+                    this.needsReconnectOnResume = true;
+                  } else {
+                    this.callbacks.onError(new Error(message));
+                  }
                 }
               },
               onclose: (closeEv?: CloseEvent) => {
@@ -497,12 +518,19 @@ export class GeminiLiveTranscriber {
                   );
                   return;
                 }
-                // Unexpected mid-recording drop on long calls: seamlessly recover
+                // Unexpected mid-recording drop on long calls: seamlessly recover (defer if manually paused)
                 if (
                   !this.isStopping &&
                   !this.isRotating &&
                   this.activeSession === openedSession
                 ) {
+                  if (this.isPaused) {
+                    socketTracker.flush();
+                    this.activeSession = null;
+                    this.isActiveSetupComplete = false;
+                    this.needsReconnectOnResume = true;
+                    return;
+                  }
                   void this.hotSwapSession('偵測到連線重置，正在無縫續連⋯', true);
                 }
               },
@@ -548,8 +576,12 @@ export class GeminiLiveTranscriber {
     }
 
     if ((msg.goAway || rawMsg['go_away']) && !this.isStopping && !this.isRotating) {
-      logLiveEvent('goAway received, rotating session');
-      void this.hotSwapSession('長會議滿 10 分鐘自動無縫切換通道⋯', false);
+      if (this.isPaused) {
+        this.needsReconnectOnResume = true;
+      } else {
+        logLiveEvent('goAway received, rotating session');
+        void this.hotSwapSession('長會議滿 10 分鐘自動無縫切換通道⋯', false);
+      }
     }
 
     const content = (msg.serverContent ??
@@ -640,6 +672,10 @@ export class GeminiLiveTranscriber {
         );
       }
       this.flushSignalCallback?.();
+      if (this.isRotationPending && !this.isStopping && !this.isRotating) {
+        this.isRotationPending = false;
+        void this.hotSwapSession('長錄音自動無縫續連中⋯', false);
+      }
     } else if (
       !isFromRetiring &&
       (content.turnComplete ||
@@ -651,12 +687,39 @@ export class GeminiLiveTranscriber {
     }
   }
 
-  private scheduleProactiveRotation(): void {
+  private clearRotationTimers(): void {
+    this.isRotationPending = false;
+    if (this.rotationSoftTimer) {
+      clearTimeout(this.rotationSoftTimer);
+      this.rotationSoftTimer = null;
+    }
     if (this.rotationTimer) {
       clearTimeout(this.rotationTimer);
+      this.rotationTimer = null;
+    }
+  }
+
+  private scheduleProactiveRotation(): void {
+    this.clearRotationTimers();
+    if (
+      this.rotateSoftWindowMs > 0 &&
+      this.rotateIntervalMs > this.rotateSoftWindowMs
+    ) {
+      const softDelay = this.rotateIntervalMs - this.rotateSoftWindowMs;
+      this.rotationSoftTimer = setTimeout(() => {
+        this.rotationSoftTimer = null;
+        if (this.isStopping || this.isRotating || this.isPaused) return;
+        if (!this.latestInterimText && this.utteranceStartAtMs === null) {
+          void this.hotSwapSession('長錄音自動無縫續連中⋯', false);
+        } else {
+          this.isRotationPending = true;
+        }
+      }, softDelay);
     }
     this.rotationTimer = setTimeout(() => {
-      if (!this.isStopping) {
+      this.rotationTimer = null;
+      this.isRotationPending = false;
+      if (!this.isStopping && !this.isPaused) {
         void this.hotSwapSession('長錄音自動無縫續連中⋯', false);
       }
     }, this.rotateIntervalMs);
@@ -666,19 +729,37 @@ export class GeminiLiveTranscriber {
     if (this.isStopping) return Promise.resolve(false);
     if (ms <= 0) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      const cancel = () => {
+      let settled = false;
+      const cleanup = () => {
         clearTimeout(timer);
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('online', onOnline);
+        }
         if (this.cancelReconnectDelay === cancel) {
           this.cancelReconnectDelay = null;
         }
+      };
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(false);
       };
+      const onOnline = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(!this.isStopping);
+      };
       const timer = setTimeout(() => {
-        if (this.cancelReconnectDelay === cancel) {
-          this.cancelReconnectDelay = null;
-        }
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(!this.isStopping);
       }, ms);
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', onOnline, { once: true });
+      }
       this.cancelReconnectDelay = cancel;
     });
   }
@@ -691,8 +772,9 @@ export class GeminiLiveTranscriber {
     notice: string,
     isUnexpectedDrop = false
   ): Promise<void> {
-    if (this.isRotating || this.isStopping) return;
+    if (this.isRotating || this.isStopping || this.isPaused) return;
     this.isRotating = true;
+    this.clearRotationTimers();
     this.callbacks.onStatusNotice?.(notice);
 
     if (this.cadenceHoldTimer) {
@@ -706,7 +788,8 @@ export class GeminiLiveTranscriber {
         this.pendingRotationChunks.push(held);
       }
     }
-    this.resetUtteranceCadence();
+    this.activeSpeechChunks = 0;
+    this.breathDipChunks = 0;
 
     const retiringSession = this.activeSession;
     const retiringTracker = this.activeUsageTracker;
@@ -714,13 +797,17 @@ export class GeminiLiveTranscriber {
     if (isUnexpectedDrop) {
       logLiveEvent('unexpected drop detected, flushing pending interim before reconnect');
       this.promoteRemainingInterim('reconnect-flush');
+      this.resetUtteranceCadence();
       this.activeSession = null;
       this.isActiveSetupComplete = false;
     }
 
     try {
       for (let attempt = 1; attempt <= this.maxReconnectAttempts; attempt++) {
-        if (this.isStopping) return;
+        if (this.isStopping || this.isPaused) {
+          if (this.isPaused) this.needsReconnectOnResume = true;
+          return;
+        }
         if (attempt > 1) {
           this.callbacks.onStatusNotice?.(
             `${notice}（第 ${attempt}/${this.maxReconnectAttempts} 次重試）`
@@ -731,12 +818,13 @@ export class GeminiLiveTranscriber {
           const { session: nextSession, usageTracker: nextTracker } =
             await this.openConfiguredSession();
 
-          if (this.isStopping) {
+          if (this.isStopping || this.isPaused) {
             try {
               nextSession.close();
             } catch {
               // Ignore close error on cancelled hot-swap
             }
+            if (this.isPaused) this.needsReconnectOnResume = true;
             return;
           }
 
@@ -745,6 +833,7 @@ export class GeminiLiveTranscriber {
             this.retiringUtteranceStartAtMs = this.utteranceStartAtMs;
             this.retiringSessionFinalized = false;
             this.latestInterimText = '';
+            this.resetUtteranceCadence();
             this.callbacks.onInterimTranscript('');
           }
 
@@ -828,19 +917,24 @@ export class GeminiLiveTranscriber {
 
           this.scheduleProactiveRotation();
           this.callbacks.onStatusNotice?.('');
+          this.callbacks.onReconnected?.();
           return;
         } catch {
           if (this.isStopping) return;
           if (attempt < this.maxReconnectAttempts) {
-            const delayMs = this.reconnectBaseDelayMs * 2 ** (attempt - 1);
+            const delayMs = Math.min(
+              5_000,
+              this.reconnectBaseDelayMs * 2 ** (attempt - 1)
+            );
             const shouldContinue = await this.waitReconnectDelay(delayMs);
             if (!shouldContinue) return;
           }
         }
       }
 
-      if (!this.isStopping) {
+      if (!this.isStopping && !this.isPaused) {
         this.promoteRemainingInterim('reconnect-exhausted');
+        this.resetUtteranceCadence();
         this.activeSession = null;
         this.isActiveSetupComplete = false;
         retiringTracker?.flush();
@@ -848,6 +942,8 @@ export class GeminiLiveTranscriber {
         this.callbacks.onError(
           new Error('Gemini Live 連線中斷且自動重連失敗，請檢查網路後停止並重新錄音。')
         );
+      } else if (this.isPaused) {
+        this.needsReconnectOnResume = true;
       }
     } finally {
       this.isRotating = false;
@@ -1042,6 +1138,78 @@ export class GeminiLiveTranscriber {
     } catch {
       // Ignore transient socket error; onclose auto-recovery handles dropped sockets
     }
+    if (this.isRotationPending && !this.isStopping && !this.isRotating && !this.isPaused) {
+      this.isRotationPending = false;
+      void this.hotSwapSession('長錄音自動無縫續連中⋯', false);
+    }
+  }
+
+  /**
+   * Pauses proactive rotation and auto-reconnect timers during a manual user pause
+   * while flushing the trailing utterance so the server doesn't hold an open turn.
+   */
+  pause(): void {
+    if (this.isStopping || this.isPaused) return;
+    this.isPaused = true;
+    this.clearRotationTimers();
+    this.cancelReconnectDelay?.();
+    this.cancelReconnectDelay = null;
+    this.notifySilencePause();
+  }
+
+  /**
+   * Resumes proactive rotation after a manual pause, cleanly reconnecting a fresh
+   * WebSocket if the previous session closed or signaled goAway while paused.
+   */
+  async resume(): Promise<void> {
+    if (this.isStopping || !this.isPaused) return;
+    this.isPaused = false;
+
+    if (!this.needsReconnectOnResume && this.activeSession && this.isActiveSetupComplete) {
+      this.scheduleProactiveRotation();
+      return;
+    }
+
+    this.needsReconnectOnResume = false;
+    if (this.activeSession) {
+      try {
+        this.activeSession.close();
+      } catch {
+        // Ignore close error on stale paused socket
+      }
+      this.activeUsageTracker?.flush();
+      this.activeSession = null;
+      this.activeUsageTracker = null;
+      this.isActiveSetupComplete = false;
+    }
+
+    const opened = await this.openConfiguredSession();
+    if (this.isStopping || this.isPaused) {
+      try {
+        opened.session.close();
+      } catch {
+        // Ignore close error on cancelled resume
+      }
+      if (this.isPaused) {
+        this.needsReconnectOnResume = true;
+      }
+      return;
+    }
+
+    this.activeSession = opened.session;
+    this.activeUsageTracker = opened.usageTracker;
+    this.isActiveSetupComplete = true;
+
+    while (this.pendingRotationChunks.length > 0) {
+      const buffered = this.pendingRotationChunks.shift();
+      if (buffered) {
+        this.writeAudioChunk(buffered);
+      }
+    }
+
+    this.scheduleProactiveRotation();
+    this.callbacks.onStatusNotice?.('');
+    this.callbacks.onReconnected?.();
   }
 
   /**
@@ -1056,10 +1224,7 @@ export class GeminiLiveTranscriber {
     this.releaseCadenceHold();
     this.resetUtteranceCadence();
     this.isStopping = true;
-    if (this.rotationTimer) {
-      clearTimeout(this.rotationTimer);
-      this.rotationTimer = null;
-    }
+    this.clearRotationTimers();
 
     const session = this.activeSession;
     if (!session) {
@@ -1157,6 +1322,8 @@ export class GeminiLiveTranscriber {
 
   close(): void {
     this.isStopping = true;
+    this.isPaused = false;
+    this.needsReconnectOnResume = false;
     this.isActiveSetupComplete = false;
     this.hasUnflushedAudio = false;
     this.cancelPendingConnect?.();
@@ -1174,10 +1341,7 @@ export class GeminiLiveTranscriber {
     this.retiringUtteranceStartAtMs = null;
     this.retiringSessionFinalized = false;
     this.resetUtteranceCadence();
-    if (this.rotationTimer) {
-      clearTimeout(this.rotationTimer);
-      this.rotationTimer = null;
-    }
+    this.clearRotationTimers();
     if (this.retiringDrainTimer) {
       clearTimeout(this.retiringDrainTimer);
       this.retiringDrainTimer = null;

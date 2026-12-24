@@ -1,3 +1,4 @@
+import { formatUsd } from '../services/usageMonitor';
 import {
   getTranscriptionModeLabel,
   type RecordingSessionRecord,
@@ -32,6 +33,10 @@ export function buildMarkdownReport(record: RecordingSessionRecord): string {
     );
   }
 
+  if (record.estimatedCostUsd !== undefined && record.estimatedCostUsd > 0) {
+    lines.push(`- 本次預估費用：${formatUsd(record.estimatedCostUsd, 'full')} USD`);
+  }
+
   lines.push('', '---', '');
 
   if (record.summaryMarkdown) {
@@ -40,6 +45,7 @@ export function buildMarkdownReport(record: RecordingSessionRecord): string {
 
   lines.push(`## 雙語逐字稿（原文 + ${record.targetLanguage}）`, '');
   for (const seg of record.segments) {
+    if (seg.audioRetryPending) continue;
     lines.push(`**[${seg.formattedTime}]** ${seg.verbatimText}`);
     if (seg.translatedText) {
       lines.push(`> ${seg.translatedText}`);

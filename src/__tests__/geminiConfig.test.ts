@@ -176,6 +176,7 @@ describe('Gemini API compatibility hardening', () => {
     const firstConfig = calls[0]?.config as Record<string, unknown>;
     expect(firstConfig).toEqual({
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      systemInstruction: expect.any(String),
     });
     expect('abortSignal' in firstConfig).toBe(false);
 
