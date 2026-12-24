@@ -53,14 +53,10 @@ interface RecorderDockProps {
   onDownloadMarkdown: () => void;
 }
 
-const INPUT_LANG_OPTIONS: Array<{ id: InputLanguageMode; label: string }> = [
+export const INPUT_LANG_OPTIONS: Array<{ id: InputLanguageMode; label: string }> = [
   { id: 'en-US', label: '英文 EN' },
-  { id: 'zh-TW', label: '中文 ZH' },
-  { id: 'zh-en', label: '中+英' },
-  { id: 'ja-JP', label: '日文 JA' },
   { id: 'de-DE', label: '德文 DE' },
   { id: 'fr-FR', label: '法文 FR' },
-  { id: 'en-de', label: '英+德' },
   { id: 'auto', label: '自動' },
 ];
 
@@ -102,6 +98,9 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
   const isActive = isConnecting || isRecording || isPaused;
   const isFinalizing = phase === 'FINALIZING';
   const isVadFilteringActive = transcriptionMode === 'eco' || vadEnabled;
+  const isQuickInputLanguage = INPUT_LANG_OPTIONS.some(
+    (opt) => opt.id === inputLanguage
+  );
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -193,8 +192,11 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
           <span className="timer-readout" id="recorder-timer-readout">
             {formatElapsedTimestamp(elapsedMs)}
           </span>
-          {isActive && (
-            <span className="wake-badge">
+          {(isActive || !isQuickInputLanguage) && (
+            <span
+              className="wake-badge"
+              title={!isActive ? '目前使用設定頁面所選的輸入語言' : undefined}
+            >
               {getInputLanguageLabel(inputLanguage)}
             </span>
           )}

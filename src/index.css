@@ -699,6 +699,8 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 0.28rem;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Input Language Quick Switcher in Dock */

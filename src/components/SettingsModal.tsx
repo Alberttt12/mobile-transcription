@@ -271,7 +271,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
             <option value="auto">自動偵測多國語言（Auto-detect）</option>
           </select>
           <p className="field-hint">
-            亦可直接於主畫面錄音鍵上方橫向滑動切換「英文 EN / 中文 ZH / 中+英 / 日文 JA / 德文 DE / 法文 FR」。指定語言可大幅減少雜音環境下的誤判。
+            主畫面錄音鍵上方預設提供「英文 EN / 德文 DE / 法文 FR / 自動」快速切換，其他語言可於此處選擇。指定語言可大幅減少雜音環境下的誤判。
           </p>
         </div>
 

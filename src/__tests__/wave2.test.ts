@@ -1,3 +1,5 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   GoogleGenAI,
@@ -5,6 +7,8 @@ import type {
   LiveServerMessage,
   Session,
 } from '@google/genai';
+import { INPUT_LANG_OPTIONS, RecorderDock } from '../components/RecorderDock';
+import { SettingsModal } from '../components/SettingsModal';
 import {
   formatCustomVocabularyForPrompt,
   needsTranslationRepair,
@@ -601,5 +605,111 @@ describe('Wave 2: Multilingual Input Modes & Enhanced Echo Repair', () => {
         'zh-TW'
       )
     ).toBe(true);
+  });
+
+  it('restricts RecorderDock quick options to en-US, de-DE, fr-FR, and auto while SettingsModal keeps all 8', () => {
+    expect(INPUT_LANG_OPTIONS.map((o) => o.id)).toEqual([
+      'en-US',
+      'de-DE',
+      'fr-FR',
+      'auto',
+    ]);
+
+    const noop = () => {};
+    const dockEnHtml = renderToStaticMarkup(
+      React.createElement(RecorderDock, {
+        phase: 'IDLE',
+        elapsedMs: 0,
+        audioRms: 0,
+        isWakeLockActive: false,
+        hasContent: false,
+        inputLanguage: 'en-US',
+        transcriptionMode: 'live',
+        vadEnabled: true,
+        isVadSpeaking: false,
+        vadSavedPercent: 0,
+        onChangeInputLanguage: noop,
+        onChangeTranscriptionMode: noop,
+        onToggleVadEnabled: noop,
+        onStartRecording: noop,
+        onCancelConnecting: noop,
+        onStopRecording: noop,
+        onNewSession: noop,
+        onShareReport: noop,
+        onDownloadMarkdown: noop,
+      })
+    );
+
+    expect(dockEnHtml).toContain('btn-input-lang-en-US');
+    expect(dockEnHtml).toContain('btn-input-lang-de-DE');
+    expect(dockEnHtml).toContain('btn-input-lang-fr-FR');
+    expect(dockEnHtml).toContain('btn-input-lang-auto');
+    expect(dockEnHtml).not.toContain('btn-input-lang-zh-TW');
+    expect(dockEnHtml).not.toContain('btn-input-lang-zh-en');
+    expect(dockEnHtml).not.toContain('btn-input-lang-ja-JP');
+    expect(dockEnHtml).not.toContain('btn-input-lang-en-de');
+    expect(dockEnHtml).not.toContain('class="wake-badge"');
+
+    const dockZhHtml = renderToStaticMarkup(
+      React.createElement(RecorderDock, {
+        phase: 'IDLE',
+        elapsedMs: 0,
+        audioRms: 0,
+        isWakeLockActive: false,
+        hasContent: false,
+        inputLanguage: 'zh-TW',
+        transcriptionMode: 'live',
+        vadEnabled: true,
+        isVadSpeaking: false,
+        vadSavedPercent: 0,
+        onChangeInputLanguage: noop,
+        onChangeTranscriptionMode: noop,
+        onToggleVadEnabled: noop,
+        onStartRecording: noop,
+        onCancelConnecting: noop,
+        onStopRecording: noop,
+        onNewSession: noop,
+        onShareReport: noop,
+        onDownloadMarkdown: noop,
+      })
+    );
+
+    expect(dockZhHtml).toContain('btn-input-lang-en-US');
+    expect(dockZhHtml).toContain('btn-input-lang-de-DE');
+    expect(dockZhHtml).toContain('btn-input-lang-fr-FR');
+    expect(dockZhHtml).toContain('btn-input-lang-auto');
+    expect(dockZhHtml).not.toContain('btn-input-lang-zh-TW');
+    expect(dockZhHtml).not.toContain('input-lang-btn is-active');
+    expect(dockZhHtml).toContain('class="wake-badge"');
+    expect(dockZhHtml).toContain('中文 (ZH)');
+
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(SettingsModal, {
+        isOpen: true,
+        settings: {
+          apiKey: '',
+          inputLanguage: 'en-US',
+          targetLanguage: '繁體中文',
+          customVocabulary: '',
+          transcriptionMode: 'live',
+          vadEnabled: true,
+        },
+        onSave: noop,
+        onClose: noop,
+      })
+    );
+
+    for (const mode of [
+      'en-US',
+      'zh-TW',
+      'zh-en',
+      'ja-JP',
+      'de-DE',
+      'fr-FR',
+      'en-de',
+      'auto',
+    ] as const) {
+      expect(settingsHtml).toContain(`<option value="${mode}"`);
+    }
   });
 });
