@@ -24,7 +24,10 @@ import {
   type RecorderPhase,
   type TranscriptionMode,
 } from '../types/recording';
-import { formatElapsedTimestamp } from '../utils/pcmUtils';
+import {
+  formatElapsedTimestamp,
+  normalizeAudioRmsForMeter,
+} from '../utils/pcmUtils';
 
 interface RecorderDockProps {
   phase: RecorderPhase;
@@ -101,6 +104,7 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
   const isQuickInputLanguage = INPUT_LANG_OPTIONS.some(
     (opt) => opt.id === inputLanguage
   );
+  const normalizedMeter = normalizeAudioRmsForMeter(audioRms);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -227,17 +231,17 @@ export const RecorderDock: React.FC<RecorderDockProps> = React.memo(({
         ) : isActive ? (
           <div className="waveform-bars" aria-hidden="true">
             {BAR_WEIGHTS.map((w, idx) => {
-              const level = Math.max(0.16, Math.min(1, audioRms * w * 1.35));
+              const level = Math.max(0.16, Math.min(1, 0.16 + normalizedMeter * 0.84 * w));
               const heightPx = Math.round(4 + level * 18);
               const isHot =
-                level > 0.36 && (!isVadFilteringActive || isVadSpeaking);
+                normalizedMeter > 0.15 &&
+                level > 0.28 &&
+                (!isVadFilteringActive || isVadSpeaking);
               const isEcoHot = isHot && transcriptionMode === 'eco';
               return (
                 <span
                   key={idx}
-                  className={`wave-bar ${isHot ? 'is-hot' : ''} ${
-                    isEcoHot ? 'is-eco' : ''
-                  }`}
+                  className={`wave-bar${isHot ? ' is-hot' : ''}${isEcoHot ? ' is-eco' : ''}`}
                   style={{ height: `${heightPx}px` }}
                 />
               );

@@ -49,8 +49,9 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._dcPrevOut = 0;
     this._hpPrevIn = 0;
     this._hpPrevOut = 0;
-    this._dcAlpha = 1 / (1 + (2 * Math.PI * 20) / sampleRate);
-    this._hpAlpha = 1 / (1 + (2 * Math.PI * 85) / sampleRate);
+    const sr = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16000;
+    this._dcAlpha = 1 / (1 + (2 * Math.PI * 20) / sr);
+    this._hpAlpha = 1 / (1 + (2 * Math.PI * 85) / sr);
   }
 
   _pushSample(sample) {
@@ -88,6 +89,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
 
     for (let i = 0; i < channel.length; i++) {
       const raw = channel[i];
+      if (!Number.isFinite(raw)) continue;
 
       // 1st-order ~20Hz DC blocker on output PCM path
       const s = this._dcAlpha * (this._dcPrevOut + raw - this._dcPrevIn);
@@ -409,16 +411,17 @@ export class MobileAudioCapture {
 
     const recordPcmFrame = (pcm16: Int16Array, rms: number) => {
       if (!this.isCapturing || this.aborted || this.isPaused || pcm16.length === 0) return;
+      const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
       if (this.fallbackBufferingEnabled) {
-        if (rms > this.peakRms) {
-          this.peakRms = rms;
+        if (safeRms > this.peakRms) {
+          this.peakRms = safeRms;
         }
         if (this.recentPcmChunks.length >= MAX_FALLBACK_PCM_CHUNKS) {
           this.recentPcmChunks.shift();
         }
         this.recentPcmChunks.push(pcm16);
       }
-      onChunk(createLazyPcmChunk(pcm16, rms));
+      onChunk(createLazyPcmChunk(pcm16, safeRms));
     };
 
     // Load AudioWorklet via inline Blob URL (0 network latency, immune to subpath/SW caching quirks)

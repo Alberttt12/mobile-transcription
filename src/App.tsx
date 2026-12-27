@@ -90,7 +90,11 @@ import {
   downloadMarkdownFile,
   shareOrCopyReport,
 } from './utils/exportShare';
-import { formatElapsedTimestamp } from './utils/pcmUtils';
+import {
+  formatElapsedTimestamp,
+  normalizeAudioRmsForMeter,
+  shouldRenderAudioRmsChange,
+} from './utils/pcmUtils';
 
 function deriveSessionTitle(
   segments: TranscriptSegment[],
@@ -242,11 +246,12 @@ export const App: React.FC = () => {
   const lastRenderedSecRef = useRef<number>(-1);
   const lastRenderedRmsRef = useRef<number>(0);
   const updateAudioRmsThrottled = useCallback((rms: number) => {
+    const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
     const prev = lastRenderedRmsRef.current;
-    if (prev < 0.012 && rms < 0.012) return;
-    if (Math.abs(rms - prev) < 0.018) return;
-    lastRenderedRmsRef.current = rms;
-    setAudioRms(rms);
+    if (!shouldRenderAudioRmsChange(prev, safeRms)) return;
+    const nextRendered = normalizeAudioRmsForMeter(safeRms) === 0 ? 0 : safeRms;
+    lastRenderedRmsRef.current = nextRendered;
+    setAudioRms(nextRendered);
   }, []);
   const createRateLimitedQueue = useCallback(
     (label: 'translation' | 'eco', tier: ApiRateTier = 'auto') => {

@@ -231,3 +231,33 @@ export function formatElapsedTimestamp(ms: number): string {
   }
   return `${mm}:${ss}`;
 }
+
+/**
+ * Maps linear (gain-scaled) RMS to a perceptual dB-based meter level in [0, 1].
+ * Quiet room noise (<= -38 dB, RMS <= ~0.0126) maps cleanly to 0; loud speech
+ * (-4 dB, RMS >= ~0.63) saturates at 1.
+ */
+export function normalizeAudioRmsForMeter(audioRms: number): number {
+  if (!Number.isFinite(audioRms) || audioRms <= 0.0126) {
+    return 0;
+  }
+  const db = 20 * Math.log10(Math.min(1, audioRms));
+  return Math.max(0, Math.min(1, (db + 38) / 34));
+}
+
+/**
+ * Determines whether a new RMS sample produces a perceptible meter change worth re-rendering.
+ * Guarantees a render when dropping back to the silence floor so bars never stick non-zero.
+ */
+export function shouldRenderAudioRmsChange(
+  prevRms: number,
+  nextRms: number,
+  minMeterDelta = 0.03
+): boolean {
+  const prevLevel = normalizeAudioRmsForMeter(prevRms);
+  const nextLevel = normalizeAudioRmsForMeter(nextRms);
+  if (prevLevel === 0 && nextLevel === 0) return false;
+  if (nextLevel === 0) return true;
+  return Math.abs(nextLevel - prevLevel) >= minMeterDelta;
+}
+
