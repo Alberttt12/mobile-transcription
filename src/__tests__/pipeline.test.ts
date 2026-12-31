@@ -1104,7 +1104,7 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
       softSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.008 }, i * 100);
     }
     for (let i = 4; i <= 6; i++) {
-      softSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.018 }, i * 100);
+      softSeg.processChunk({ pcm16: makeTaggedChunk(i), rms: 0.012 }, i * 100);
     }
     expect(softSeg.getStats().isSpeaking).toBe(false);
     softSeg.flushRemaining();

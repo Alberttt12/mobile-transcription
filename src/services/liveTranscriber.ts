@@ -5,6 +5,7 @@ import {
   type LiveServerMessage,
   Modality,
   type Session,
+  StartSensitivity,
 } from '@google/genai';
 import { LIVE_TRANSCRIBE_MODEL, getCachedGeminiClient } from '../config/geminiConfig';
 import type { ApiTokenUsageDelta } from '../types/usage';
@@ -291,6 +292,7 @@ export class GeminiLiveTranscriber {
   private cancelReconnectDelay: (() => void) | null = null;
   private retiringDrainTimer: ReturnType<typeof setTimeout> | null = null;
   private retiringSession: Session | null = null;
+  private consecutiveSendErrors = 0;
 
   constructor(options: LiveTranscriberOptions) {
     const factory = options.clientFactory ?? getCachedGeminiClient;
@@ -340,7 +342,13 @@ export class GeminiLiveTranscriber {
     this.isStopping = false;
     this.isPaused = false;
     this.needsReconnectOnResume = false;
-    let opened: { session: Session; usageTracker: LiveSocketUsageTracker };
+    this.consecutiveSendErrors = 0;
+    let opened: {
+      session: Session;
+      usageTracker: LiveSocketUsageTracker;
+      isClosed: () => boolean;
+      getCloseReason: () => string;
+    };
     try {
       opened = await this.openConfiguredSession();
     } catch (err) {
@@ -359,6 +367,11 @@ export class GeminiLiveTranscriber {
       return;
     }
 
+    if (opened.isClosed()) {
+      const reason = opened.getCloseReason() ? ` (${opened.getCloseReason()})` : '';
+      throw new Error(`Gemini Live 連線於就緒後立即關閉${reason}，請檢查網路或 API Key。`);
+    }
+
     this.activeSession = opened.session;
     this.activeUsageTracker = opened.usageTracker;
     this.isActiveSetupComplete = true;
@@ -369,8 +382,15 @@ export class GeminiLiveTranscriber {
   private openConfiguredSession(): Promise<{
     session: Session;
     usageTracker: LiveSocketUsageTracker;
+    isClosed: () => boolean;
+    getCloseReason: () => string;
   }> {
-    return new Promise<{ session: Session; usageTracker: LiveSocketUsageTracker }>(
+    return new Promise<{
+      session: Session;
+      usageTracker: LiveSocketUsageTracker;
+      isClosed: () => boolean;
+      getCloseReason: () => string;
+    }>(
       (resolve, reject) => {
         if (this.isStopping) {
           const abortErr = new Error('Gemini Live 連線已取消');
@@ -381,6 +401,8 @@ export class GeminiLiveTranscriber {
 
         let settled = false;
         let gotSetupComplete = false;
+        let closedAfterSetup = false;
+        let closeReason = '';
         let openedSession: Session | null = null;
         const socketTracker = new LiveSocketUsageTracker(this.callbacks.onUsage);
 
@@ -440,7 +462,12 @@ export class GeminiLiveTranscriber {
             clearTimeout(setupTimeout);
             cleanupCancel();
             socketTracker.recordSessionOpened();
-            resolve({ session: openedSession, usageTracker: socketTracker });
+            resolve({
+              session: openedSession,
+              usageTracker: socketTracker,
+              isClosed: () => closedAfterSetup,
+              getCloseReason: () => closeReason,
+            });
           }
         };
 
@@ -451,7 +478,9 @@ export class GeminiLiveTranscriber {
               responseModalities: [Modality.TEXT],
               realtimeInputConfig: {
                 automaticActivityDetection: {
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
                   endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                  prefixPaddingMs: 300,
                   silenceDurationMs: 1200,
                 },
               },
@@ -516,6 +545,11 @@ export class GeminiLiveTranscriber {
                   reject(
                     new Error(`Gemini Live 連線於初始化完成前關閉${reason}，請檢查 API Key 權限。`)
                   );
+                  return;
+                }
+                if (this.activeSession !== openedSession) {
+                  closedAfterSetup = true;
+                  closeReason = closeEv?.reason ?? '';
                   return;
                 }
                 // Unexpected mid-recording drop on long calls: seamlessly recover (defer if manually paused)
@@ -815,8 +849,12 @@ export class GeminiLiveTranscriber {
         }
 
         try {
-          const { session: nextSession, usageTracker: nextTracker } =
-            await this.openConfiguredSession();
+          const {
+            session: nextSession,
+            usageTracker: nextTracker,
+            isClosed,
+            getCloseReason,
+          } = await this.openConfiguredSession();
 
           if (this.isStopping || this.isPaused) {
             try {
@@ -828,6 +866,11 @@ export class GeminiLiveTranscriber {
             return;
           }
 
+          if (isClosed()) {
+            const reason = getCloseReason() ? ` (${getCloseReason()})` : '';
+            throw new Error(`Gemini Live 連線於就緒後立即關閉${reason}`);
+          }
+
           if (!isUnexpectedDrop && retiringSession) {
             this.retiringInterimText = this.latestInterimText.trim();
             this.retiringUtteranceStartAtMs = this.utteranceStartAtMs;
@@ -837,6 +880,7 @@ export class GeminiLiveTranscriber {
             this.callbacks.onInterimTranscript('');
           }
 
+          this.consecutiveSendErrors = 0;
           this.activeSession = nextSession;
           this.activeUsageTracker = nextTracker;
           this.isActiveSetupComplete = true;
@@ -966,10 +1010,21 @@ export class GeminiLiveTranscriber {
           mimeType: 'audio/pcm;rate=16000',
         },
       });
+      this.consecutiveSendErrors = 0;
       this.activeUsageTracker?.recordPcmChunk(base64Pcm);
     } catch {
       if (this.pendingRotationChunks.length < MAX_PENDING_ROTATION_CHUNKS) {
         this.pendingRotationChunks.push(base64Pcm);
+      }
+      this.consecutiveSendErrors++;
+      if (
+        this.consecutiveSendErrors >= 3 &&
+        !this.isStopping &&
+        !this.isRotating &&
+        !this.isPaused
+      ) {
+        this.consecutiveSendErrors = 0;
+        void this.hotSwapSession('偵測到串流傳送異常，正在自動重連⋯', true);
       }
     }
   }
@@ -1089,21 +1144,21 @@ export class GeminiLiveTranscriber {
     const now = Date.now();
     if (rms !== undefined) {
       if (this.utteranceStartAtMs === null) {
-        if (rms >= 0.03) {
+        if (rms >= 0.016) {
           this.utteranceStartAtMs = now;
           this.activeSpeechChunks = 1;
           this.breathDipChunks = 0;
-          this.speechPeakEmaRms = Math.max(0.08, rms);
+          this.speechPeakEmaRms = Math.max(0.04, rms);
         }
       } else {
         const breathCutoff = Math.max(
-          0.032,
+          0.016,
           Math.min(0.14, this.speechPeakEmaRms * 0.35)
         );
         if (rms >= breathCutoff) {
           this.activeSpeechChunks++;
           this.breathDipChunks = 0;
-          if (rms >= 0.04) {
+          if (rms >= 0.02) {
             this.speechPeakEmaRms = this.speechPeakEmaRms * 0.9 + rms * 0.1;
           }
         } else {
@@ -1196,6 +1251,13 @@ export class GeminiLiveTranscriber {
       return;
     }
 
+    if (opened.isClosed()) {
+      this.needsReconnectOnResume = true;
+      const reason = opened.getCloseReason() ? ` (${opened.getCloseReason()})` : '';
+      throw new Error(`Gemini Live 連線於恢復後立即關閉${reason}，請檢查網路或 API Key。`);
+    }
+
+    this.consecutiveSendErrors = 0;
     this.activeSession = opened.session;
     this.activeUsageTracker = opened.usageTracker;
     this.isActiveSetupComplete = true;
@@ -1326,6 +1388,7 @@ export class GeminiLiveTranscriber {
     this.needsReconnectOnResume = false;
     this.isActiveSetupComplete = false;
     this.hasUnflushedAudio = false;
+    this.consecutiveSendErrors = 0;
     this.cancelPendingConnect?.();
     this.cancelPendingConnect = null;
     this.cancelReconnectDelay?.();

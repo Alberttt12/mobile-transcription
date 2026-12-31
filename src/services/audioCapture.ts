@@ -1,4 +1,5 @@
 import {
+  AdaptiveMicGain,
   downsampleTo16kInt16,
   int16ToBase64,
   normalizeQuietPcmChunks,
@@ -256,6 +257,7 @@ export class MobileAudioCapture {
   private peakRms = 0;
   private fallbackBufferingEnabled = true;
   private isPaused = false;
+  private readonly micGain = new AdaptiveMicGain();
 
   private readonly handleVisibilityChange = async () => {
     if (
@@ -307,6 +309,7 @@ export class MobileAudioCapture {
     this.recentPcmChunks = [];
     this.peakRms = 0;
     this.fallbackBufferingEnabled = true;
+    this.micGain.reset();
 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('目前瀏覽器不支援麥克風錄音（請確認使用 HTTPS 網址開啟）。');
@@ -412,16 +415,20 @@ export class MobileAudioCapture {
     const recordPcmFrame = (pcm16: Int16Array, rms: number) => {
       if (!this.isCapturing || this.aborted || this.isPaused || pcm16.length === 0) return;
       const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
+      const { pcm16: effectivePcm, rms: effectiveRms } = this.micGain.process(
+        pcm16,
+        safeRms
+      );
       if (this.fallbackBufferingEnabled) {
-        if (safeRms > this.peakRms) {
-          this.peakRms = safeRms;
+        if (effectiveRms > this.peakRms) {
+          this.peakRms = effectiveRms;
         }
         if (this.recentPcmChunks.length >= MAX_FALLBACK_PCM_CHUNKS) {
           this.recentPcmChunks.shift();
         }
-        this.recentPcmChunks.push(pcm16);
+        this.recentPcmChunks.push(effectivePcm);
       }
-      onChunk(createLazyPcmChunk(pcm16, safeRms));
+      onChunk(createLazyPcmChunk(effectivePcm, effectiveRms));
     };
 
     // Load AudioWorklet via inline Blob URL (0 network latency, immune to subpath/SW caching quirks)
@@ -493,7 +500,7 @@ export class MobileAudioCapture {
    * Returns true if the microphone captured audible speech energy above ambient floor.
    */
   hasAudibleSignal(): boolean {
-    return this.recentPcmChunks.length > 0 && this.peakRms > 0.025;
+    return this.recentPcmChunks.length > 0 && this.peakRms > 0.014;
   }
 
   /**
@@ -542,6 +549,7 @@ export class MobileAudioCapture {
    */
   async resume(): Promise<void> {
     if (!this.isCapturing || this.aborted || !this.isPaused) return;
+    this.micGain.reset();
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
         track.enabled = true;
@@ -585,6 +593,7 @@ export class MobileAudioCapture {
     this.isCapturing = false;
     this.isPaused = false;
     this.wasInterrupted = false;
+    this.micGain.reset();
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     if (this.audioCtxStateCleanup) {

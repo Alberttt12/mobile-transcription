@@ -9,36 +9,34 @@ export interface VadStats {
   isSpeaking: boolean;
 }
 
-const MAX_NOISE_FLOOR_RMS = 0.085;
+const MAX_NOISE_FLOOR_RMS = 0.072;
 
 class AdaptiveThresholdTracker {
   private readonly minOnsetRms: number;
-  private noiseFloorRms = 0.01;
+  private noiseFloorRms = 0.006;
   private speakingWindowFrames = 0;
   private speakingWindowMinRms = Infinity;
+  private speakingWindowMaxRms = 0;
 
-  constructor(minOnsetRms = 0.024) {
+  constructor(minOnsetRms = 0.016) {
     this.minOnsetRms = minOnsetRms;
   }
 
   get onsetThreshold(): number {
-    return Math.max(this.minOnsetRms, Math.min(0.18, this.noiseFloorRms * 2.15));
+    return Math.max(this.minOnsetRms, Math.min(0.145, this.noiseFloorRms * 2.05));
   }
 
   get sustainThreshold(): number {
-    return Math.max(0.014, this.onsetThreshold * 0.56);
+    return Math.max(0.0095, this.onsetThreshold * 0.56);
   }
 
   updateAmbientFloor(rms: number): void {
     if (rms < this.noiseFloorRms) {
-      const updated = this.noiseFloorRms * 0.88 + rms * 0.12;
-      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+      const updated = this.noiseFloorRms * 0.85 + rms * 0.15;
+      this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
     } else if (rms < this.sustainThreshold) {
-      const updated = this.noiseFloorRms * 0.98 + rms * 0.02;
-      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
-    } else if (rms < this.onsetThreshold) {
-      const updated = this.noiseFloorRms * 0.992 + rms * 0.008;
-      this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+      const updated = this.noiseFloorRms * 0.985 + rms * 0.015;
+      this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
     }
   }
 
@@ -47,27 +45,37 @@ class AdaptiveThresholdTracker {
     if (rms < this.speakingWindowMinRms) {
       this.speakingWindowMinRms = rms;
     }
-    if (this.speakingWindowFrames >= 30) {
-      if (
+    if (rms > this.speakingWindowMaxRms) {
+      this.speakingWindowMaxRms = rms;
+    }
+    if (this.speakingWindowFrames >= 25) {
+      const isStationaryNoise =
         this.speakingWindowMinRms > this.noiseFloorRms * 1.05 &&
-        this.speakingWindowMinRms < 0.14
-      ) {
+        this.speakingWindowMinRms < 0.095 &&
+        this.speakingWindowMaxRms <=
+          Math.max(
+            this.speakingWindowMinRms * 1.45,
+            this.speakingWindowMinRms + 0.015
+          );
+      if (isStationaryNoise) {
         const updated =
-          this.noiseFloorRms * 0.65 + this.speakingWindowMinRms * 0.35;
-        this.noiseFloorRms = Math.max(0.004, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+          this.noiseFloorRms * 0.45 + this.speakingWindowMinRms * 0.55;
+        this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
       }
       this.speakingWindowFrames = 0;
       this.speakingWindowMinRms = Infinity;
+      this.speakingWindowMaxRms = 0;
     }
   }
 
   resetSpeakingWindow(): void {
     this.speakingWindowFrames = 0;
     this.speakingWindowMinRms = Infinity;
+    this.speakingWindowMaxRms = 0;
   }
 
   reset(): void {
-    this.noiseFloorRms = 0.01;
+    this.noiseFloorRms = 0.006;
     this.resetSpeakingWindow();
   }
 }
@@ -77,7 +85,7 @@ export interface LiveVadStreamGateOptions {
   preRollChunks?: number;
   /** Number of consecutive 100ms silent chunks before pausing stream (default: 14 = 1400ms) */
   hangoverChunks?: number;
-  /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
+  /** Minimum RMS threshold to trigger speech onset (default: 0.016) */
   minOnsetRms?: number;
   onForwardChunk: (base64Pcm: string, rms: number) => void;
   onSilencePause: () => void;
@@ -108,7 +116,7 @@ export class LiveVadStreamGate {
   constructor(options: LiveVadStreamGateOptions) {
     this.preRollMax = options.preRollChunks ?? 6;
     this.hangoverMax = options.hangoverChunks ?? 14;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
+    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.016);
     this.onForwardChunk = options.onForwardChunk;
     this.onSilencePause = options.onSilencePause;
     this.onGateStateChange = options.onGateStateChange;
@@ -247,7 +255,7 @@ export interface EcoVadSegmenterOptions {
   hardMaxChunks?: number;
   /** Minimum active voice chunks required to emit an utterance (default: 3 = 300ms, filters isolated clicks) */
   minSpeechActiveChunks?: number;
-  /** Minimum RMS threshold to trigger speech onset (default: 0.024) */
+  /** Minimum RMS threshold to trigger speech onset (default: 0.016) */
   minOnsetRms?: number;
   onUtteranceWav: (utterance: EcoUtteranceAudio) => void;
   onActivityChange?: (isSpeaking: boolean, savedPercent: number) => void;
@@ -293,7 +301,7 @@ export class EcoVadSegmenter {
     this.softMaxChunks = options.softMaxChunks ?? 140;
     this.hardMaxChunks = options.hardMaxChunks ?? 200;
     this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 3;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.024);
+    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.016);
     this.onUtteranceWav = options.onUtteranceWav;
     this.onActivityChange = options.onActivityChange;
   }

@@ -200,6 +200,147 @@ export function normalizeQuietPcmChunks(
   });
 }
 
+export interface AdaptiveMicGainOptions {
+  /** Target gain-scaled RMS for normal speech after boost (default: 0.11) */
+  targetSpeechRms?: number;
+  /** Minimum gain-scaled RMS before soft-speech boosting engages (default: 0.0085) */
+  minSpeechRms?: number;
+  /** Maximum adaptive gain factor (default: 5.0) */
+  maxGain?: number;
+  /** Maximum Int16 peak amplitude allowed after gain (default: 26000) */
+  peakCeiling?: number;
+}
+
+/**
+ * Streaming adaptive microphone gain for normal-distance speech capture.
+ * Leaves quiet room noise unboosted so VAD silence detection remains clean,
+ * backs off on stationary background noise (3s+ low-variance windows),
+ * and caps peak amplitude to prevent digital clipping on loud speech.
+ */
+export class AdaptiveMicGain {
+  private readonly targetSpeechRms: number;
+  private readonly minSpeechRms: number;
+  private readonly maxGain: number;
+  private readonly peakCeiling: number;
+
+  private ambientRms = 0.006;
+  private currentGain = 1.0;
+  private winFrames = 0;
+  private winMinRms = Infinity;
+  private winMaxRms = 0;
+
+  constructor(options?: AdaptiveMicGainOptions) {
+    this.targetSpeechRms = options?.targetSpeechRms ?? 0.11;
+    this.minSpeechRms = options?.minSpeechRms ?? 0.0085;
+    this.maxGain = options?.maxGain ?? 5.0;
+    this.peakCeiling = options?.peakCeiling ?? 26000;
+  }
+
+  private resetWindow(): void {
+    this.winFrames = 0;
+    this.winMinRms = Infinity;
+    this.winMaxRms = 0;
+  }
+
+  process(
+    pcm16: Int16Array,
+    rawRms: number
+  ): { pcm16: Int16Array; rms: number; gain: number } {
+    if (pcm16.length === 0 || !Number.isFinite(rawRms) || rawRms <= 0) {
+      this.resetWindow();
+      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+      return { pcm16, rms: 0, gain: 1 };
+    }
+
+    let peak = 0;
+    for (let i = 0; i < pcm16.length; i++) {
+      const abs = Math.abs(pcm16[i]);
+      if (abs > peak) peak = abs;
+    }
+    if (peak === 0) {
+      this.resetWindow();
+      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+      return { pcm16, rms: 0, gain: 1 };
+    }
+
+    const speechEngageThreshold = Math.max(
+      this.minSpeechRms,
+      this.ambientRms * 1.45
+    );
+    if (rawRms < speechEngageThreshold) {
+      if (rawRms < this.ambientRms) {
+        this.ambientRms = Math.max(0.002, this.ambientRms * 0.85 + rawRms * 0.15);
+      } else {
+        this.ambientRms = Math.min(0.045, this.ambientRms * 0.985 + rawRms * 0.015);
+      }
+      this.resetWindow();
+      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+      return { pcm16, rms: rawRms, gain: 1 };
+    }
+
+    this.winFrames++;
+    if (rawRms < this.winMinRms) this.winMinRms = rawRms;
+    if (rawRms > this.winMaxRms) this.winMaxRms = rawRms;
+    if (this.winFrames >= 25) {
+      if (
+        this.winMinRms > this.ambientRms * 1.05 &&
+        this.winMinRms < 0.095 &&
+        this.winMaxRms <= Math.max(this.winMinRms * 1.35, this.winMinRms + 0.01)
+      ) {
+        this.ambientRms = Math.min(
+          0.065,
+          this.ambientRms * 0.45 + this.winMinRms * 0.55
+        );
+      }
+      this.resetWindow();
+    }
+
+    if (rawRms < Math.max(this.minSpeechRms, this.ambientRms * 1.45)) {
+      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+      return { pcm16, rms: rawRms, gain: 1 };
+    }
+
+    const desiredGain = Math.max(
+      1,
+      Math.min(
+        this.maxGain,
+        this.targetSpeechRms / rawRms,
+        this.peakCeiling / peak
+      )
+    );
+    if (desiredGain > this.currentGain) {
+      this.currentGain = this.currentGain * 0.4 + desiredGain * 0.6;
+    } else {
+      this.currentGain = desiredGain;
+    }
+
+    const effectiveGain = Math.max(
+      1,
+      Math.min(this.currentGain, this.peakCeiling / peak)
+    );
+    if (effectiveGain <= 1.02) {
+      return { pcm16, rms: rawRms, gain: 1 };
+    }
+
+    const boosted = new Int16Array(pcm16.length);
+    for (let i = 0; i < pcm16.length; i++) {
+      const scaled = Math.round(pcm16[i] * effectiveGain);
+      boosted[i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
+    }
+    return {
+      pcm16: boosted,
+      rms: Math.min(1, rawRms * effectiveGain),
+      gain: effectiveGain,
+    };
+  }
+
+  reset(): void {
+    this.ambientRms = 0.006;
+    this.currentGain = 1.0;
+    this.resetWindow();
+  }
+}
+
 /**
  * Encodes Int16Array buffer (little-endian) to Base64 string for Gemini Live API audio/pcm;rate=16000.
  */
