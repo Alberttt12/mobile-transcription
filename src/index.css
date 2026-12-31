@@ -933,6 +933,17 @@ button:disabled {
   white-space: nowrap;
 }
 
+.settings-version-footer {
+  margin: 0.2rem 0 0;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+  opacity: 0.65;
+  letter-spacing: 0.02em;
+  user-select: all;
+}
+
 .subtle-link {
   color: var(--signal-fast);
   text-decoration: none;

@@ -9,6 +9,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { APP_VERSION_LABEL } from '../config/appVersion';
 import {
   FAST_TEXT_MODEL,
   LIVE_TRANSCRIBE_MODEL,
@@ -346,6 +347,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
         <button id="btn-save-settings" type="submit" className="solid-btn">
           儲存設定
         </button>
+
+        <p id="settings-app-version" className="settings-version-footer">
+          FlashNote {APP_VERSION_LABEL}
+        </p>
       </form>
     </div>
   );

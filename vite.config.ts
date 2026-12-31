@@ -1,10 +1,48 @@
 /// <reference types="vitest/config" />
+import { execSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function resolveAppVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync('./package.json', 'utf8')) as {
+      version?: string;
+    };
+    return typeof pkg.version === 'string' && pkg.version.trim()
+      ? pkg.version.trim()
+      : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function resolveCommitSha(): string {
+  try {
+    const sha = execSync('git rev-parse --short HEAD', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (sha) return sha;
+  } catch {
+    // Fallback to CI env or local marker
+  }
+  const envSha = process.env.GITHUB_SHA?.trim().slice(0, 7);
+  return envSha || 'local';
+}
+
+const appVersion = resolveAppVersion();
+const commitSha = resolveCommitSha();
+const buildDate = new Date().toISOString().slice(0, 10);
+
 export default defineConfig({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __APP_COMMIT_SHA__: JSON.stringify(commitSha),
+    __APP_BUILD_DATE__: JSON.stringify(buildDate),
+  },
   plugins: [
     react(),
     VitePWA({
