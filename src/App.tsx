@@ -1197,6 +1197,7 @@ export const App: React.FC = () => {
     const gen = sessionGenerationRef.current;
     const activeMode = settingsRef.current.transcriptionMode;
     const useVad = settingsRef.current.vadEnabled;
+    const captureProfile = settingsRef.current.audioCaptureProfile ?? 'standard';
     recordingModeRef.current = activeMode;
     sessionModeRef.current = activeMode;
     setSessionMode(activeMode);
@@ -1249,6 +1250,7 @@ export const App: React.FC = () => {
     // Branch 1: Quota-Saver ("超省額度") Mode — Local VAD sentence slicing + single-call Flash-Lite (~80% cheaper)
     if (activeMode === 'eco') {
       const ecoSegmenter = new EcoVadSegmenter({
+        captureProfile,
         onUtteranceWav: ({ wavBase64, startOffsetMs, hasOverlapWithPrevious }) => {
           if (sessionGenerationRef.current !== gen) return;
           enqueueEcoUtterance(wavBase64, startOffsetMs, hasOverlapWithPrevious);
@@ -1277,7 +1279,7 @@ export const App: React.FC = () => {
             if (sessionGenerationRef.current !== gen) return;
             setIsWakeLockActive(locked);
           },
-          { onInterruption: handleAudioInterruption }
+          { onInterruption: handleAudioInterruption, captureProfile }
         );
         if (sessionGenerationRef.current !== gen) {
           await audioCapture.stop();
@@ -1326,6 +1328,7 @@ export const App: React.FC = () => {
           if (sessionGenerationRef.current !== gen) return;
           if (useVad) {
             const vadGate = new LiveVadStreamGate({
+              captureProfile,
               onForwardChunk: (b64, rms) => transcriber.sendPcmChunk(b64, rms),
               onSilencePause: () => transcriber.notifySilencePause(),
               onGateStateChange: (speaking, savedPct) => {
@@ -1416,7 +1419,7 @@ export const App: React.FC = () => {
             if (sessionGenerationRef.current !== gen) return;
             setIsWakeLockActive(locked);
           },
-          { onInterruption: handleAudioInterruption }
+          { onInterruption: handleAudioInterruption, captureProfile }
         ),
         transcriber.connect(),
       ]);

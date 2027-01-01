@@ -1,5 +1,34 @@
 const RPM_WINDOW_MS = 60_000;
+const MAX_DEBUG_LOG_ENTRIES = 200;
 const requestTimestamps: number[] = [];
+const debugLogEntries: string[] = [];
+
+function formatLogTimestamp(date = new Date()): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const ms = String(date.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function recordLogLine(line: string): void {
+  if (debugLogEntries.length >= MAX_DEBUG_LOG_ENTRIES) {
+    debugLogEntries.shift();
+  }
+  debugLogEntries.push(`[${formatLogTimestamp()}] ${line}`);
+}
+
+export function getDebugLogs(): string[] {
+  return [...debugLogEntries];
+}
+
+export function formatDebugLogs(): string {
+  return debugLogEntries.join('\n');
+}
+
+export function clearDebugLogs(): void {
+  debugLogEntries.length = 0;
+}
 
 function pruneWindow(now: number): void {
   const cutoff = now - RPM_WINDOW_MS;
@@ -26,10 +55,29 @@ export function getCurrentRpm(now = Date.now()): number {
 }
 
 /**
- * Clears rolling RPM metrics for deterministic unit tests.
+ * Clears rolling RPM metrics and debug log ring buffer for deterministic unit tests.
  */
 export function resetDebugMetricsForTests(): void {
   requestTimestamps.length = 0;
+  debugLogEntries.length = 0;
+}
+
+export function logAudioCapture(
+  event: string,
+  details?: Record<string, unknown>
+): void {
+  let line = `[FlashNote][Audio] ${event}`;
+  if (details && Object.keys(details).length > 0) {
+    const kv = Object.entries(details)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join(' ');
+    if (kv) {
+      line += ` ${kv}`;
+    }
+  }
+  recordLogLine(line);
+  console.debug(line);
 }
 
 export function logVadChunk(info: {
@@ -43,22 +91,27 @@ export function logVadChunk(info: {
   if (info.durationMs !== undefined) parts.push(`dur=${info.durationMs}ms`);
   if (info.wavBytes !== undefined) parts.push(`bytes=${info.wavBytes}`);
   if (info.overlap) parts.push('overlap=true');
-  console.debug(`[FlashNote][VAD] ${parts.join(' ')}`);
+  const line = `[FlashNote][VAD] ${parts.join(' ')}`;
+  recordLogLine(line);
+  console.debug(line);
 }
 
 export function logLiveEvent(
   message: string,
   details?: Record<string, unknown>
 ): void {
+  let line = `[FlashNote][Live] ${message}`;
   if (details && Object.keys(details).length > 0) {
     const kv = Object.entries(details)
       .filter(([, v]) => v !== undefined)
       .map(([k, v]) => `${k}=${String(v)}`)
       .join(' ');
-    console.debug(`[FlashNote][Live] ${message}${kv ? ` ${kv}` : ''}`);
-    return;
+    if (kv) {
+      line += ` ${kv}`;
+    }
   }
-  console.debug(`[FlashNote][Live] ${message}`);
+  recordLogLine(line);
+  console.debug(line);
 }
 
 export function logInterimCommit(info: {
@@ -80,7 +133,9 @@ export function logInterimCommit(info: {
   }
   if (info.segmentId) parts.push(`id=${info.segmentId}`);
   if (info.totalSegments !== undefined) parts.push(`total=${info.totalSegments}`);
-  console.debug(`[FlashNote][Commit] ${parts.join(' ')}`);
+  const line = `[FlashNote][Commit] ${parts.join(' ')}`;
+  recordLogLine(line);
+  console.debug(line);
 }
 
 export function logBatchDispatch(info: {
@@ -89,9 +144,9 @@ export function logBatchDispatch(info: {
   reason: string;
   ids: string[];
 }): void {
-  console.debug(
-    `[FlashNote][Batch] reason=${info.reason} count=${info.segmentCount} chars=${info.totalChars} ids=${info.ids.join(',')}`
-  );
+  const line = `[FlashNote][Batch] reason=${info.reason} count=${info.segmentCount} chars=${info.totalChars} ids=${info.ids.join(',')}`;
+  recordLogLine(line);
+  console.debug(line);
 }
 
 export function logApiResponse(info: {
@@ -116,6 +171,7 @@ export function logApiResponse(info: {
   const numericStatus =
     typeof info.status === 'number' ? info.status : Number(info.status);
   const line = `[FlashNote][API] ${parts.join(' ')}`;
+  recordLogLine(line);
   if (info.rateLimited || info.status === 429 || numericStatus >= 500) {
     console.warn(line);
   } else {
@@ -142,5 +198,7 @@ export function logRetryEvent(info: {
   if (info.status !== undefined) parts.push(`status=${info.status}`);
   if (info.isRateLimited) parts.push('rateLimited=true');
   parts.push(`reason="${info.reason}"`);
-  console.warn(`[FlashNote][Retry] ${parts.join(' ')}`);
+  const line = `[FlashNote][Retry] ${parts.join(' ')}`;
+  recordLogLine(line);
+  console.warn(line);
 }

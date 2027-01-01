@@ -1,7 +1,6 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  EndSensitivity,
   ThinkingLevel,
   type GoogleGenAI,
   type LiveCallbacks,
@@ -818,7 +817,7 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     expect(emitted[0].durationMs).toBeGreaterThanOrEqual(15000);
   });
 
-  it('GeminiLiveTranscriber configures END_SENSITIVITY_LOW (1200ms) and triggers cadence flush with zero-drop hold buffer', async () => {
+  it('GeminiLiveTranscriber omits realtimeInputConfig and disables automatic client-side cadence flush', async () => {
     let capturedConfig: Record<string, unknown> | undefined;
     let capturedCb: LiveCallbacks | undefined;
     const sentInputs: Array<Record<string, unknown>> = [];
@@ -832,14 +831,14 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
           capturedConfig = params.config;
           capturedCb = params.callbacks;
           const session = {
-            setupComplete: { sessionId: 'cadence-sess' },
+            setupComplete: { sessionId: 'native-vad-sess' },
             sendRealtimeInput: (payload: Record<string, unknown>) => {
               sentInputs.push(payload);
             },
             close: () => {},
           } as unknown as Session;
           params.callbacks.onmessage({
-            setupComplete: { sessionId: 'cadence-sess' },
+            setupComplete: { sessionId: 'native-vad-sess' },
           } as unknown as LiveServerMessage);
           return session;
         },
@@ -849,11 +848,6 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
     const transcriber = new GeminiLiveTranscriber({
       apiKey: 'test-key',
       languageCodes: ['de-DE'],
-      softPunctuationFlushMs: 50,
-      softBreathFlushMs: 70,
-      hardUtteranceFlushMs: 120,
-      cadenceHoldMs: 60,
-      cadenceCooldownMs: 30,
       clientFactory: () => mockClient,
       callbacks: {
         onSetupReady: () => {},
@@ -865,22 +859,10 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
 
     await transcriber.connect();
 
-    const realtimeCfg = capturedConfig?.['realtimeInputConfig'] as
-      | {
-          automaticActivityDetection?: {
-            endOfSpeechSensitivity?: unknown;
-            silenceDurationMs?: number;
-          };
-        }
-      | undefined;
-    expect(realtimeCfg?.automaticActivityDetection?.endOfSpeechSensitivity).toBe(
-      EndSensitivity.END_SENSITIVITY_LOW
-    );
-    expect(realtimeCfg?.automaticActivityDetection?.silenceDurationMs).toBe(1200);
+    expect(capturedConfig?.['realtimeInputConfig']).toBeUndefined();
 
-    // Simulate speech onset + interim sentence punctuation past softPunctuationFlushMs
+    // Streaming continuous audio + interim punctuation must NOT trigger automatic audioStreamEnd
     transcriber.sendPcmChunk('P1', 0.25);
-    await new Promise((r) => setTimeout(r, 65));
     capturedCb?.onmessage({
       serverContent: {
         interimInputTranscription: {
@@ -888,19 +870,12 @@ describe('Client-Side VAD Silence Gate & Quota-Saver (Eco) Pipeline', () => {
         },
       },
     } as unknown as LiveServerMessage);
+    transcriber.sendPcmChunk('P2', 0.08);
+    expect(sentInputs).not.toContainEqual({ audioStreamEnd: true });
 
-    // Must have flushed audioStreamEnd: true immediately without losing next chunk during hold
+    // Explicit silence pause from client VAD still sends audioStreamEnd: true
+    transcriber.notifySilencePause();
     expect(sentInputs).toContainEqual({ audioStreamEnd: true });
-    transcriber.sendPcmChunk('HELD-CHUNK', 0.25);
-    expect(sentInputs.some((p) => (p.audio as { data?: string } | undefined)?.data === 'HELD-CHUNK')).toBe(
-      false
-    );
-
-    // Hold window drains HELD-CHUNK cleanly
-    await new Promise((r) => setTimeout(r, 85));
-    expect(sentInputs.some((p) => (p.audio as { data?: string } | undefined)?.data === 'HELD-CHUNK')).toBe(
-      true
-    );
 
     transcriber.close();
   });

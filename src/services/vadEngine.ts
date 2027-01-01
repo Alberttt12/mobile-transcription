@@ -1,3 +1,4 @@
+import type { AudioCaptureProfile } from '../types/recording';
 import { encodePcmChunksToWavBase64 } from './audioCapture';
 import { logVadChunk } from './debugLogger';
 
@@ -9,38 +10,89 @@ export interface VadStats {
   isSpeaking: boolean;
 }
 
-const MAX_NOISE_FLOOR_RMS = 0.072;
-
 class AdaptiveThresholdTracker {
   private readonly minOnsetRms: number;
+  private readonly maxNoiseFloorRms: number;
+  private readonly maxOnsetThreshold: number;
+  private readonly onsetMultiplier: number;
+  private readonly sustainRatio: number;
+  private readonly allowSpeakingFloorAdapt: boolean;
+  private readonly adaptWindowFrames: number;
+  private readonly adaptMaxFloorCandidate: number;
+  private readonly adaptMaxVarianceRatio: number;
+  private readonly adaptMaxVarianceDelta: number;
+  private readonly adaptBlendWeight: number;
+
   private noiseFloorRms = 0.006;
   private speakingWindowFrames = 0;
   private speakingWindowMinRms = Infinity;
   private speakingWindowMaxRms = 0;
 
-  constructor(minOnsetRms = 0.016) {
+  constructor(
+    minOnsetRms = 0.016,
+    captureProfile: AudioCaptureProfile = 'standard'
+  ) {
     this.minOnsetRms = minOnsetRms;
+    if (captureProfile === 'broadcast') {
+      this.maxNoiseFloorRms = 0.028;
+      this.maxOnsetThreshold = 0.062;
+      this.onsetMultiplier = 1.6;
+      this.sustainRatio = 0.56;
+      this.allowSpeakingFloorAdapt = false;
+      this.adaptWindowFrames = 40;
+      this.adaptMaxFloorCandidate = 0.045;
+      this.adaptMaxVarianceRatio = 1.22;
+      this.adaptMaxVarianceDelta = 0.008;
+      this.adaptBlendWeight = 0.35;
+    } else {
+      this.maxNoiseFloorRms = 0.036;
+      this.maxOnsetThreshold = 0.078;
+      this.onsetMultiplier = 2.05;
+      this.sustainRatio = 0.56;
+      this.allowSpeakingFloorAdapt = true;
+      this.adaptWindowFrames = 40;
+      this.adaptMaxFloorCandidate = 0.045;
+      this.adaptMaxVarianceRatio = 1.22;
+      this.adaptMaxVarianceDelta = 0.008;
+      this.adaptBlendWeight = 0.35;
+    }
   }
 
   get onsetThreshold(): number {
-    return Math.max(this.minOnsetRms, Math.min(0.145, this.noiseFloorRms * 2.05));
+    return Math.max(
+      this.minOnsetRms,
+      Math.min(this.maxOnsetThreshold, this.noiseFloorRms * this.onsetMultiplier)
+    );
   }
 
   get sustainThreshold(): number {
-    return Math.max(0.0095, this.onsetThreshold * 0.56);
+    return Math.max(0.0095, this.onsetThreshold * this.sustainRatio);
+  }
+
+  getThresholds(): {
+    noiseFloorRms: number;
+    onsetThreshold: number;
+    sustainThreshold: number;
+  } {
+    return {
+      noiseFloorRms: this.noiseFloorRms,
+      onsetThreshold: this.onsetThreshold,
+      sustainThreshold: this.sustainThreshold,
+    };
   }
 
   updateAmbientFloor(rms: number): void {
     if (rms < this.noiseFloorRms) {
       const updated = this.noiseFloorRms * 0.85 + rms * 0.15;
-      this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+      this.noiseFloorRms = Math.max(0.003, Math.min(this.maxNoiseFloorRms, updated));
     } else if (rms < this.sustainThreshold) {
       const updated = this.noiseFloorRms * 0.985 + rms * 0.015;
-      this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+      this.noiseFloorRms = Math.max(0.003, Math.min(this.maxNoiseFloorRms, updated));
     }
   }
 
   observeSpeakingFrame(rms: number): void {
+    if (!this.allowSpeakingFloorAdapt) return;
     this.speakingWindowFrames++;
     if (rms < this.speakingWindowMinRms) {
       this.speakingWindowMinRms = rms;
@@ -48,19 +100,20 @@ class AdaptiveThresholdTracker {
     if (rms > this.speakingWindowMaxRms) {
       this.speakingWindowMaxRms = rms;
     }
-    if (this.speakingWindowFrames >= 25) {
+    if (this.speakingWindowFrames >= this.adaptWindowFrames) {
       const isStationaryNoise =
         this.speakingWindowMinRms > this.noiseFloorRms * 1.05 &&
-        this.speakingWindowMinRms < 0.095 &&
+        this.speakingWindowMinRms < this.adaptMaxFloorCandidate &&
         this.speakingWindowMaxRms <=
           Math.max(
-            this.speakingWindowMinRms * 1.45,
-            this.speakingWindowMinRms + 0.015
+            this.speakingWindowMinRms * this.adaptMaxVarianceRatio,
+            this.speakingWindowMinRms + this.adaptMaxVarianceDelta
           );
       if (isStationaryNoise) {
         const updated =
-          this.noiseFloorRms * 0.45 + this.speakingWindowMinRms * 0.55;
-        this.noiseFloorRms = Math.max(0.003, Math.min(MAX_NOISE_FLOOR_RMS, updated));
+          this.noiseFloorRms * (1 - this.adaptBlendWeight) +
+          this.speakingWindowMinRms * this.adaptBlendWeight;
+        this.noiseFloorRms = Math.max(0.003, Math.min(this.maxNoiseFloorRms, updated));
       }
       this.speakingWindowFrames = 0;
       this.speakingWindowMinRms = Infinity;
@@ -87,6 +140,8 @@ export interface LiveVadStreamGateOptions {
   hangoverChunks?: number;
   /** Minimum RMS threshold to trigger speech onset (default: 0.016) */
   minOnsetRms?: number;
+  /** Audio capture profile affecting noise floor ceiling and anti-lock-on tuning (default: 'standard') */
+  captureProfile?: AudioCaptureProfile;
   onForwardChunk: (base64Pcm: string, rms: number) => void;
   onSilencePause: () => void;
   onGateStateChange?: (isSpeaking: boolean, savedPercent: number) => void;
@@ -116,7 +171,10 @@ export class LiveVadStreamGate {
   constructor(options: LiveVadStreamGateOptions) {
     this.preRollMax = options.preRollChunks ?? 6;
     this.hangoverMax = options.hangoverChunks ?? 14;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.016);
+    this.tracker = new AdaptiveThresholdTracker(
+      options.minOnsetRms ?? 0.016,
+      options.captureProfile ?? 'standard'
+    );
     this.onForwardChunk = options.onForwardChunk;
     this.onSilencePause = options.onSilencePause;
     this.onGateStateChange = options.onGateStateChange;
@@ -257,6 +315,8 @@ export interface EcoVadSegmenterOptions {
   minSpeechActiveChunks?: number;
   /** Minimum RMS threshold to trigger speech onset (default: 0.016) */
   minOnsetRms?: number;
+  /** Audio capture profile affecting noise floor ceiling and anti-lock-on tuning (default: 'standard') */
+  captureProfile?: AudioCaptureProfile;
   onUtteranceWav: (utterance: EcoUtteranceAudio) => void;
   onActivityChange?: (isSpeaking: boolean, savedPercent: number) => void;
 }
@@ -301,7 +361,10 @@ export class EcoVadSegmenter {
     this.softMaxChunks = options.softMaxChunks ?? 140;
     this.hardMaxChunks = options.hardMaxChunks ?? 200;
     this.minSpeechActiveChunks = options.minSpeechActiveChunks ?? 3;
-    this.tracker = new AdaptiveThresholdTracker(options.minOnsetRms ?? 0.016);
+    this.tracker = new AdaptiveThresholdTracker(
+      options.minOnsetRms ?? 0.016,
+      options.captureProfile ?? 'standard'
+    );
     this.onUtteranceWav = options.onUtteranceWav;
     this.onActivityChange = options.onActivityChange;
   }

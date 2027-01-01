@@ -1,6 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { DEFAULT_ENV_GEMINI_API_KEY } from '../config/geminiConfig';
 import {
+  isValidAudioCaptureProfile,
   isValidInputLanguageMode,
   type AppSettings,
   type RecordingSessionRecord,
@@ -82,6 +83,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   transcriptionMode: 'live',
   vadEnabled: true,
   apiRateTier: 'auto',
+  audioCaptureProfile: 'standard',
 };
 
 export function loadAppSettings(): AppSettings {
@@ -96,6 +98,11 @@ export function loadAppSettings(): AppSettings {
       : 'en-US';
     const validMode = parsed.transcriptionMode === 'eco' ? 'eco' : 'live';
     const validRateTier = parsed.apiRateTier === 'paid' ? 'paid' : 'auto';
+    const validCaptureProfile = isValidAudioCaptureProfile(
+      parsed.audioCaptureProfile
+    )
+      ? parsed.audioCaptureProfile
+      : 'standard';
 
     return {
       apiKey:
@@ -109,6 +116,7 @@ export function loadAppSettings(): AppSettings {
       transcriptionMode: validMode,
       vadEnabled: typeof parsed.vadEnabled === 'boolean' ? parsed.vadEnabled : true,
       apiRateTier: validRateTier,
+      audioCaptureProfile: validCaptureProfile,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

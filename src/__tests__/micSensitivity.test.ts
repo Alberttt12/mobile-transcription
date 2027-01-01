@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  StartSensitivity,
   type GoogleGenAI,
   type LiveCallbacks,
   type LiveConnectParameters,
@@ -29,35 +28,41 @@ function rawRmsFromInt16(frame: Int16Array): number {
   return Math.min(1, Math.sqrt(sumSq / frame.length) * RMS_DISPLAY_GAIN);
 }
 
-describe('AdaptiveMicGain streaming sensitivity', () => {
-  it('boosts quiet normal-distance speech, leaves silence unboosted, and prevents loud clipping', () => {
-    const gain = new AdaptiveMicGain();
+describe('AdaptiveMicGain smooth leveler', () => {
+  it('passes audio untouched in standard mode so hardware AGC never fights software gain', () => {
+    const gain = new AdaptiveMicGain({ mode: 'standard' });
+    const quietFrame = makeInt16Frame(175);
+    const res = gain.process(quietFrame, 0.012);
+    expect(res.gain).toBe(1);
+    expect(res.rms).toBe(0.012);
+    expect(res.pcm16).toBe(quietFrame);
+  });
 
-    // Quiet room silence (rawRms = 0.004) must remain untouched
-    const silence = makeInt16Frame(40);
-    const silRes = gain.process(silence, 0.004);
+  it('smoothly boosts quiet speech in broadcast mode, leaves silence unboosted, and prevents loud clipping', () => {
+    const gain = new AdaptiveMicGain({ mode: 'broadcast' });
+
+    // Pure room silence (rawRms = 0.002 < 0.004) must remain untouched
+    const silence = makeInt16Frame(20);
+    const silRes = gain.process(silence, 0.002);
     expect(silRes.gain).toBe(1);
-    expect(silRes.rms).toBe(0.004);
+    expect(silRes.rms).toBe(0.002);
     expect(silRes.pcm16).toBe(silence);
 
-    // Normal-distance quiet speech (rawRms = 0.012 and 0.025) gets boosted cleanly
+    // Distant quiet speech (rawRms = 0.012) smoothly ramps up across frames
     const quietFrame = makeInt16Frame(175);
     const q1 = gain.process(quietFrame, 0.012);
     const q2 = gain.process(quietFrame, 0.012);
-    expect(q1.gain).toBeGreaterThan(2.5);
+    const q3 = gain.process(quietFrame, 0.012);
+    expect(q1.gain).toBeGreaterThan(1.5);
     expect(q2.gain).toBeGreaterThan(q1.gain);
-    expect(q2.rms).toBeGreaterThan(0.04);
-    expect(q2.pcm16).not.toBe(quietFrame);
+    expect(q3.gain).toBeGreaterThan(q2.gain);
+    expect(q3.gain).toBeLessThanOrEqual(4.0);
+    expect(q3.rms).toBeGreaterThan(0.03);
+    expect(q3.pcm16).not.toBe(quietFrame);
 
-    const midFrame = makeInt16Frame(360);
-    const midRes = gain.process(midFrame, 0.025);
-    expect(midRes.gain).toBeGreaterThan(1.5);
-    expect(midRes.rms).toBeGreaterThan(0.08);
-
-    // Loud speech (rawRms = 0.35, peak near ceiling) must clamp safely without clipping
+    // Loud speech (rawRms = 0.35, peak near ceiling) reduces gain immediately without clipping
     const loudFrame = makeInt16Frame(22000);
     const loudRes = gain.process(loudFrame, 0.35);
-    expect(loudRes.gain).toBe(1);
     let maxAbs = 0;
     for (let i = 0; i < loudRes.pcm16.length; i++) {
       const abs = Math.abs(loudRes.pcm16[i]);
@@ -66,30 +71,32 @@ describe('AdaptiveMicGain streaming sensitivity', () => {
     expect(maxAbs).toBeLessThanOrEqual(26000);
   });
 
-  it('backs off on 3s+ stationary background noise (0.06)', () => {
-    const gain = new AdaptiveMicGain();
+  it('levels steady cabin noise smoothly without 0.045/0.065 gain pumping', () => {
+    const gain = new AdaptiveMicGain({ mode: 'broadcast' });
     const noiseFrame = makeInt16Frame(900);
 
-    // Initial frame sees elevated energy above default ambient floor and boosts
-    const first = gain.process(noiseFrame, 0.06);
-    expect(first.gain).toBeGreaterThan(1);
-
-    // After sustained stationary noise (60 x 100ms = 6s), ambient adapts up and gain backs off to 1
-    let last = first;
-    for (let i = 0; i < 60; i++) {
-      last = gain.process(noiseFrame, 0.06);
+    // Warm up leveler over 30 frames (3s) at rms = 0.06
+    for (let i = 0; i < 30; i++) {
+      gain.process(noiseFrame, 0.06);
     }
-    expect(last.gain).toBe(1);
-    expect(last.rms).toBe(0.06);
+
+    const steadyGains: number[] = [];
+    for (let i = 0; i < 100; i++) {
+      const rms = 0.06 + (i % 2 === 0 ? -0.002 : 0.002);
+      steadyGains.push(gain.process(noiseFrame, rms).gain);
+    }
+    const minG = Math.min(...steadyGains);
+    const maxG = Math.max(...steadyGains);
+    expect(maxG - minG).toBeLessThan(0.1);
   });
 });
 
-describe('MobileAudioCapture normal-distance quiet mic integration', () => {
+describe('MobileAudioCapture broadcast quiet mic integration', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('boosts quiet Float32 frames so hasAudibleSignal, LiveVadStreamGate, and EcoVadSegmenter all trigger', async () => {
+  it('boosts quiet Float32 frames in broadcast mode so hasAudibleSignal, LiveVadStreamGate, and EcoVadSegmenter all trigger', async () => {
     const getUserMediaSpy = vi.fn(async () => ({
       getTracks: () => [
         {
@@ -151,20 +158,26 @@ describe('MobileAudioCapture normal-distance quiet mic integration', () => {
     try {
       const capture = new MobileAudioCapture();
       const gate = new LiveVadStreamGate({
+        captureProfile: 'broadcast',
         onForwardChunk: () => {},
         onSilencePause: () => {},
       });
       const emittedEco: Array<{ durationMs: number }> = [];
       const eco = new EcoVadSegmenter({
+        captureProfile: 'broadcast',
         onUtteranceWav: (u) => emittedEco.push({ durationMs: u.durationMs }),
       });
 
       const chunks: Array<{ rms: number; pcm16: Int16Array }> = [];
-      await capture.start((chunk) => {
-        chunks.push({ rms: chunk.rms, pcm16: chunk.pcm16 });
-        gate.processChunk(chunk);
-        eco.processChunk(chunk, chunks.length * 100);
-      });
+      await capture.start(
+        (chunk) => {
+          chunks.push({ rms: chunk.rms, pcm16: chunk.pcm16 });
+          gate.processChunk(chunk);
+          eco.processChunk(chunk, chunks.length * 100);
+        },
+        undefined,
+        { captureProfile: 'broadcast' }
+      );
 
       // Quiet normal-distance speech: sine amp 0.005 -> raw rms ≈ 0.0113, amp 0.007 -> raw rms ≈ 0.0158
       const makeQuietFloat = (amp: number) => {
@@ -177,7 +190,7 @@ describe('MobileAudioCapture normal-distance quiet mic integration', () => {
 
       const rawQuietA = makeQuietFloat(0.005);
       const rawQuietB = makeQuietFloat(0.007);
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 6; i++) {
         processorRef.current?.onaudioprocess?.({
           inputBuffer: { getChannelData: () => (i % 2 === 0 ? rawQuietA : rawQuietB) },
         });
@@ -186,7 +199,7 @@ describe('MobileAudioCapture normal-distance quiet mic integration', () => {
       // Raw unboosted rms of 0.005 sine is ~0.0113 (well below old 0.025 threshold)
       expect(rawRmsFromInt16(makeInt16Frame(Math.round(0.005 * 0x7fff)))).toBeLessThan(0.015);
       // Boosted frames must exceed audible fallback threshold and trigger both VAD engines
-      expect(chunks[chunks.length - 1].rms).toBeGreaterThan(0.03);
+      expect(chunks[chunks.length - 1].rms).toBeGreaterThan(0.025);
       expect(capture.hasAudibleSignal()).toBe(true);
       expect(gate.getStats().isSpeaking).toBe(true);
       expect(eco.getStats().isSpeaking).toBe(true);
@@ -268,12 +281,12 @@ describe('VAD anti-self-deafening for dynamic continuous speech', () => {
   });
 });
 
-describe('GeminiLiveTranscriber sensitivity config and send-error recovery', () => {
+describe('GeminiLiveTranscriber native endpointing and send-error recovery', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('configures START_SENSITIVITY_HIGH with prefixPaddingMs: 300 and reconnects after 3 consecutive send errors', async () => {
+  it('omits realtimeInputConfig.automaticActivityDetection and reconnects after 3 consecutive send errors', async () => {
     vi.useFakeTimers();
     const connectConfigs: LiveConnectParameters[] = [];
     const callbacksList: LiveCallbacks[] = [];
@@ -325,12 +338,7 @@ describe('GeminiLiveTranscriber sensitivity config and send-error recovery', () 
     await vi.advanceTimersByTimeAsync(1);
     await connectP;
 
-    expect(
-      connectConfigs[0]?.config?.realtimeInputConfig?.automaticActivityDetection
-    ).toMatchObject({
-      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-      prefixPaddingMs: 300,
-    });
+    expect(connectConfigs[0]?.config?.realtimeInputConfig).toBeUndefined();
 
     // 3 consecutive send errors must trigger automatic hotSwapSession recovery
     transcriber.sendPcmChunk('c1', 0.05);

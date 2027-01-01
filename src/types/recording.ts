@@ -82,6 +82,14 @@ export interface RecordingSessionRecord {
 
 export type ApiRateTier = 'auto' | 'paid';
 
+export type AudioCaptureProfile = 'standard' | 'broadcast';
+
+export function isValidAudioCaptureProfile(
+  value: unknown
+): value is AudioCaptureProfile {
+  return value === 'standard' || value === 'broadcast';
+}
+
 export interface AppSettings {
   apiKey: string;
   inputLanguage: InputLanguageMode;
@@ -90,6 +98,7 @@ export interface AppSettings {
   transcriptionMode: TranscriptionMode;
   vadEnabled: boolean;
   apiRateTier?: ApiRateTier;
+  audioCaptureProfile?: AudioCaptureProfile;
 }
 
 export function resolveBcp47LanguageCodes(mode: InputLanguageMode): string[] {

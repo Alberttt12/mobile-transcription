@@ -158,6 +158,77 @@ export function computeSpeechBandRms(
   return Math.min(1, Math.sqrt(sumSq / samples.length) * RMS_DISPLAY_GAIN);
 }
 
+/**
+ * 2nd-order Butterworth high-pass filter (Q = 1/sqrt(2), 12 dB/oct) implemented
+ * in Direct Form II Transposed to remove DC offset and low-frequency train rumble.
+ */
+export class BiquadHighPassFilter {
+  private readonly cutoffHz: number;
+  private cachedSampleRate = 0;
+  private b0 = 1;
+  private b1 = 0;
+  private b2 = 0;
+  private a1 = 0;
+  private a2 = 0;
+  private z1 = 0;
+  private z2 = 0;
+
+  constructor(cutoffHz = 90) {
+    this.cutoffHz = cutoffHz;
+  }
+
+  private updateCoefficients(sampleRate: number): void {
+    const safeSr = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 16000;
+    if (safeSr === this.cachedSampleRate) return;
+    this.cachedSampleRate = safeSr;
+
+    const fc = Math.max(10, Math.min(safeSr * 0.45, this.cutoffHz));
+    const w0 = (2 * Math.PI * fc) / safeSr;
+    const cosW0 = Math.cos(w0);
+    const sinW0 = Math.sin(w0);
+    const alpha = sinW0 / Math.SQRT2;
+    const a0 = 1 + alpha;
+
+    this.b0 = ((1 + cosW0) / 2) / a0;
+    this.b1 = -(1 + cosW0) / a0;
+    this.b2 = ((1 + cosW0) / 2) / a0;
+    this.a1 = (-2 * cosW0) / a0;
+    this.a2 = (1 - alpha) / a0;
+  }
+
+  processSample(sample: number, sampleRate: number): number {
+    if (!Number.isFinite(sample)) return 0;
+    this.updateCoefficients(sampleRate);
+    const y = this.b0 * sample + this.z1;
+    this.z1 = this.b1 * sample - this.a1 * y + this.z2;
+    this.z2 = this.b2 * sample - this.a2 * y;
+    return y;
+  }
+
+  processBuffer(samples: Float32Array, sampleRate: number): Float32Array {
+    if (samples.length === 0) return new Float32Array(0);
+    this.updateCoefficients(sampleRate);
+    const out = new Float32Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i];
+      if (!Number.isFinite(x)) {
+        out[i] = 0;
+        continue;
+      }
+      const y = this.b0 * x + this.z1;
+      this.z1 = this.b1 * x - this.a1 * y + this.z2;
+      this.z2 = this.b2 * x - this.a2 * y;
+      out[i] = y;
+    }
+    return out;
+  }
+
+  reset(): void {
+    this.z1 = 0;
+    this.z2 = 0;
+  }
+}
+
 export interface QuietNormalizeOptions {
   minPeak?: number;
   quietCeiling?: number;
@@ -201,54 +272,53 @@ export function normalizeQuietPcmChunks(
 }
 
 export interface AdaptiveMicGainOptions {
+  /** Capture profile mode: 'standard' passes through (hardware AGC), 'broadcast' runs smooth leveler (default: 'broadcast') */
+  mode?: 'standard' | 'broadcast';
   /** Target gain-scaled RMS for normal speech after boost (default: 0.11) */
   targetSpeechRms?: number;
-  /** Minimum gain-scaled RMS before soft-speech boosting engages (default: 0.0085) */
+  /** Minimum raw RMS before leveling engages so pure digital silence stays unboosted (default: 0.004) */
   minSpeechRms?: number;
-  /** Maximum adaptive gain factor (default: 5.0) */
+  /** Maximum adaptive gain factor (default: 4.0) */
   maxGain?: number;
   /** Maximum Int16 peak amplitude allowed after gain (default: 26000) */
   peakCeiling?: number;
 }
 
 /**
- * Streaming adaptive microphone gain for normal-distance speech capture.
- * Leaves quiet room noise unboosted so VAD silence detection remains clean,
- * backs off on stationary background noise (3s+ low-variance windows),
- * and caps peak amplitude to prevent digital clipping on loud speech.
+ * Smooth streaming microphone leveler for far-field / broadcast capture.
+ * - In 'standard' mode, passes audio untouched so iOS/browser hardware AGC never fights software gain.
+ * - In 'broadcast' mode, smoothly levels low-SNR distant speech using per-sample linear gain ramping
+ *   (no 100ms step clicks or stationary-threshold pumping) with peak limiting to prevent clipping.
  */
 export class AdaptiveMicGain {
+  private readonly mode: 'standard' | 'broadcast';
   private readonly targetSpeechRms: number;
   private readonly minSpeechRms: number;
   private readonly maxGain: number;
   private readonly peakCeiling: number;
 
-  private ambientRms = 0.006;
-  private currentGain = 1.0;
-  private winFrames = 0;
-  private winMinRms = Infinity;
-  private winMaxRms = 0;
+  private appliedGain = 1.0;
 
   constructor(options?: AdaptiveMicGainOptions) {
+    this.mode = options?.mode ?? 'broadcast';
     this.targetSpeechRms = options?.targetSpeechRms ?? 0.11;
-    this.minSpeechRms = options?.minSpeechRms ?? 0.0085;
-    this.maxGain = options?.maxGain ?? 5.0;
+    this.minSpeechRms = options?.minSpeechRms ?? 0.004;
+    this.maxGain = options?.maxGain ?? 4.0;
     this.peakCeiling = options?.peakCeiling ?? 26000;
-  }
-
-  private resetWindow(): void {
-    this.winFrames = 0;
-    this.winMinRms = Infinity;
-    this.winMaxRms = 0;
   }
 
   process(
     pcm16: Int16Array,
     rawRms: number
   ): { pcm16: Int16Array; rms: number; gain: number } {
-    if (pcm16.length === 0 || !Number.isFinite(rawRms) || rawRms <= 0) {
-      this.resetWindow();
-      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+    const safeRms = Number.isFinite(rawRms) && rawRms > 0 ? rawRms : 0;
+
+    if (this.mode === 'standard') {
+      return { pcm16, rms: safeRms, gain: 1 };
+    }
+
+    if (pcm16.length === 0 || safeRms <= 0) {
+      this.appliedGain = 1 + (this.appliedGain - 1) * 0.85;
       return { pcm16, rms: 0, gain: 1 };
     }
 
@@ -258,86 +328,79 @@ export class AdaptiveMicGain {
       if (abs > peak) peak = abs;
     }
     if (peak === 0) {
-      this.resetWindow();
-      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
+      this.appliedGain = 1 + (this.appliedGain - 1) * 0.85;
       return { pcm16, rms: 0, gain: 1 };
     }
 
-    const speechEngageThreshold = Math.max(
-      this.minSpeechRms,
-      this.ambientRms * 1.45
-    );
-    if (rawRms < speechEngageThreshold) {
-      if (rawRms < this.ambientRms) {
-        this.ambientRms = Math.max(0.002, this.ambientRms * 0.85 + rawRms * 0.15);
-      } else {
-        this.ambientRms = Math.min(0.045, this.ambientRms * 0.985 + rawRms * 0.015);
-      }
-      this.resetWindow();
-      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
-      return { pcm16, rms: rawRms, gain: 1 };
-    }
+    const maxSafeGain = Math.max(1, this.peakCeiling / peak);
+    let endGain: number;
 
-    this.winFrames++;
-    if (rawRms < this.winMinRms) this.winMinRms = rawRms;
-    if (rawRms > this.winMaxRms) this.winMaxRms = rawRms;
-    if (this.winFrames >= 25) {
-      if (
-        this.winMinRms > this.ambientRms * 1.05 &&
-        this.winMinRms < 0.095 &&
-        this.winMaxRms <= Math.max(this.winMinRms * 1.35, this.winMinRms + 0.01)
-      ) {
-        this.ambientRms = Math.min(
-          0.065,
-          this.ambientRms * 0.45 + this.winMinRms * 0.55
+    if (safeRms < this.minSpeechRms) {
+      // Pure digital/room silence: smoothly release toward unity gain
+      endGain = Math.min(maxSafeGain, this.appliedGain + (1 - this.appliedGain) * 0.2);
+    } else {
+      const desiredGain = Math.max(
+        1,
+        Math.min(this.maxGain, this.targetSpeechRms / safeRms, maxSafeGain)
+      );
+      if (desiredGain >= this.appliedGain) {
+        // Slow smooth boost to avoid pumping on ambient modulation
+        endGain = Math.min(
+          maxSafeGain,
+          this.appliedGain + (desiredGain - this.appliedGain) * 0.25
+        );
+      } else {
+        // Fast protective reduction on loud transients
+        endGain = Math.min(
+          maxSafeGain,
+          this.appliedGain + (desiredGain - this.appliedGain) * 0.65
         );
       }
-      this.resetWindow();
     }
 
-    if (rawRms < Math.max(this.minSpeechRms, this.ambientRms * 1.45)) {
-      this.currentGain = 1 + (this.currentGain - 1) * 0.85;
-      return { pcm16, rms: rawRms, gain: 1 };
-    }
-
-    const desiredGain = Math.max(
-      1,
-      Math.min(
-        this.maxGain,
-        this.targetSpeechRms / rawRms,
-        this.peakCeiling / peak
-      )
-    );
-    if (desiredGain > this.currentGain) {
-      this.currentGain = this.currentGain * 0.4 + desiredGain * 0.6;
-    } else {
-      this.currentGain = desiredGain;
-    }
-
-    const effectiveGain = Math.max(
-      1,
-      Math.min(this.currentGain, this.peakCeiling / peak)
-    );
-    if (effectiveGain <= 1.02) {
-      return { pcm16, rms: rawRms, gain: 1 };
+    const startGain = this.appliedGain;
+    if (startGain <= 1.01 && endGain <= 1.01) {
+      this.appliedGain = 1;
+      return { pcm16, rms: safeRms, gain: 1 };
     }
 
     const boosted = new Int16Array(pcm16.length);
-    for (let i = 0; i < pcm16.length; i++) {
-      const scaled = Math.round(pcm16[i] * effectiveGain);
-      boosted[i] = scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
+    const sampleLimit = peak <= this.peakCeiling ? this.peakCeiling : 32767;
+    if (endGain < startGain) {
+      const rampLen = Math.min(pcm16.length, 64);
+      const rampStep = rampLen > 1 ? (endGain - startGain) / (rampLen - 1) : 0;
+      for (let i = 0; i < pcm16.length; i++) {
+        const g = i < rampLen ? startGain + rampStep * i : endGain;
+        const scaled = Math.round(pcm16[i] * g);
+        boosted[i] =
+          scaled < -sampleLimit
+            ? -sampleLimit
+            : scaled > sampleLimit
+            ? sampleLimit
+            : scaled;
+      }
+    } else {
+      const rampDenom = pcm16.length > 1 ? pcm16.length - 1 : 1;
+      const gainDelta = endGain - startGain;
+      for (let i = 0; i < pcm16.length; i++) {
+        const g = startGain + (gainDelta * i) / rampDenom;
+        const scaled = Math.round(pcm16[i] * g);
+        boosted[i] =
+          scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled;
+      }
     }
+
+    this.appliedGain = endGain;
+    const avgGain = endGain < startGain ? endGain : (startGain + endGain) * 0.5;
     return {
       pcm16: boosted,
-      rms: Math.min(1, rawRms * effectiveGain),
-      gain: effectiveGain,
+      rms: Math.min(1, safeRms * avgGain),
+      gain: endGain,
     };
   }
 
   reset(): void {
-    this.ambientRms = 0.006;
-    this.currentGain = 1.0;
-    this.resetWindow();
+    this.appliedGain = 1.0;
   }
 }
 

@@ -1,11 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   ExternalLink,
   Leaf,
+  Mic,
+  Radio,
   ShieldCheck,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -18,10 +22,12 @@ import {
 import type {
   ApiRateTier,
   AppSettings,
+  AudioCaptureProfile,
   InputLanguageMode,
   TargetLanguage,
   TranscriptionMode,
 } from '../types/recording';
+import { clearDebugLogs, formatDebugLogs } from '../services/debugLogger';
 import { verifyGeminiApiKey } from '../services/geminiTextService';
 
 interface SettingsModalProps {
@@ -41,6 +47,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const [showKey, setShowKey] = useState(false);
   const [testState, setTestState] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
   const [testMessage, setTestMessage] = useState('');
+  const [showDebugLogs, setShowDebugLogs] = useState(false);
+  const [debugLogsText, setDebugLogsText] = useState('');
+  const [copiedLogs, setCopiedLogs] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -248,6 +257,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
         </div>
 
         <div className="field-group">
+          <span className="field-label">麥克風收音環境</span>
+          <div className="settings-mode-grid" role="radiogroup" aria-label="麥克風收音環境">
+            <button
+              id="settings-capture-standard"
+              type="button"
+              role="radio"
+              aria-checked={(draft.audioCaptureProfile ?? 'standard') === 'standard'}
+              className={`settings-mode-card ${
+                (draft.audioCaptureProfile ?? 'standard') === 'standard'
+                  ? 'is-selected is-live'
+                  : ''
+              }`}
+              onClick={() =>
+                setDraft({
+                  ...draft,
+                  audioCaptureProfile: 'standard' as AudioCaptureProfile,
+                })
+              }
+            >
+              <div className="settings-mode-title">
+                <Mic size={14} />
+                <span>標準人聲（預設）</span>
+              </div>
+              <p className="settings-mode-desc">
+                啟用系統硬體人聲收音與降噪（iOS VPIO）＋ 90Hz 低頻過濾，適合一般對話、會議與安靜環境。
+              </p>
+            </button>
+
+            <button
+              id="settings-capture-broadcast"
+              type="button"
+              role="radio"
+              aria-checked={draft.audioCaptureProfile === 'broadcast'}
+              className={`settings-mode-card ${
+                draft.audioCaptureProfile === 'broadcast' ? 'is-selected is-eco' : ''
+              }`}
+              onClick={() =>
+                setDraft({
+                  ...draft,
+                  audioCaptureProfile: 'broadcast' as AudioCaptureProfile,
+                })
+              }
+            >
+              <div className="settings-mode-title">
+                <Radio size={14} />
+                <span>遠距／廣播（原音）</span>
+              </div>
+              <p className="settings-mode-desc">
+                關閉瀏覽器降噪與自動壓縮，改用 130Hz 列車低頻濾波與平滑增益，適合火車廣播、大講堂與高底噪遠距收音。
+              </p>
+            </button>
+          </div>
+          <p className="field-hint">
+            iPhone 使用者在列車上測試時，也請從控制中心確認「麥克風模式」為「標準」或「寬廣頻譜」（勿選「語音隔離」）。
+          </p>
+        </div>
+
+        <div className="field-group">
           <label className="field-label" htmlFor="select-input-language">
             主要聲音輸入語言（提高語音辨識準確率）
           </label>
@@ -347,6 +414,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
         <button id="btn-save-settings" type="submit" className="solid-btn">
           儲存設定
         </button>
+
+        <div className="settings-debug-section">
+          <div className="settings-debug-row">
+            <button
+              id="btn-toggle-debug-logs"
+              type="button"
+              className="settings-debug-btn"
+              onClick={() => {
+                const next = !showDebugLogs;
+                if (next) {
+                  setDebugLogsText(formatDebugLogs());
+                }
+                setShowDebugLogs(next);
+              }}
+            >
+              {showDebugLogs ? '隱藏收音與偵錯日誌' : '檢視收音與偵錯日誌'}
+            </button>
+            <button
+              id="btn-copy-debug-logs"
+              type="button"
+              className="settings-debug-btn"
+              onClick={async () => {
+                const text = formatDebugLogs();
+                setDebugLogsText(text);
+                if (!text) return;
+                try {
+                  await navigator.clipboard.writeText(text);
+                  setCopiedLogs(true);
+                  setTimeout(() => setCopiedLogs(false), 2000);
+                } catch {
+                  setShowDebugLogs(true);
+                }
+              }}
+            >
+              <Copy size={12} />
+              <span>{copiedLogs ? '已複製' : '複製日誌'}</span>
+            </button>
+            {showDebugLogs && (
+              <button
+                id="btn-clear-debug-logs"
+                type="button"
+                className="settings-debug-btn"
+                onClick={() => {
+                  clearDebugLogs();
+                  setDebugLogsText('');
+                }}
+              >
+                <Trash2 size={12} />
+                <span>清除</span>
+              </button>
+            )}
+          </div>
+          {showDebugLogs && (
+            <pre id="settings-debug-logs-pre" className="settings-debug-pre">
+              {debugLogsText ||
+                '（尚無日誌，錄音後將自動記錄麥克風實際設定與音量狀態）'}
+            </pre>
+          )}
+        </div>
 
         <p id="settings-app-version" className="settings-version-footer">
           FlashNote {APP_VERSION_LABEL}

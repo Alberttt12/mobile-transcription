@@ -1,9 +1,13 @@
+import type { AudioCaptureProfile } from '../types/recording';
 import {
   AdaptiveMicGain,
-  downsampleTo16kInt16,
+  BiquadHighPassFilter,
+  BoxcarDownsampler16k,
+  RMS_DISPLAY_GAIN,
   int16ToBase64,
   normalizeQuietPcmChunks,
 } from '../utils/pcmUtils';
+import { logAudioCapture } from './debugLogger';
 
 export interface PcmChunkEvent {
   readonly base64Pcm: string;
@@ -16,8 +20,38 @@ export interface AudioInterruptionEvent {
   message: string;
 }
 
+export interface AudioCaptureProfileConfig {
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  autoGainControl: boolean;
+  highPassCutoffHz: number;
+  useSoftwareLeveler: boolean;
+}
+
+export function getAudioCaptureProfileConfig(
+  profile: AudioCaptureProfile
+): AudioCaptureProfileConfig {
+  if (profile === 'broadcast') {
+    return {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      highPassCutoffHz: 130,
+      useSoftwareLeveler: true,
+    };
+  }
+  return {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    highPassCutoffHz: 90,
+    useSoftwareLeveler: false,
+  };
+}
+
 export interface AudioCaptureStartOptions {
   onInterruption?: (event: AudioInterruptionEvent) => void;
+  captureProfile?: AudioCaptureProfile;
 }
 
 export function createLazyPcmChunk(pcm16: Int16Array, rms: number): PcmChunkEvent {
@@ -36,7 +70,7 @@ export function createLazyPcmChunk(pcm16: Int16Array, rms: number): PcmChunkEven
 
 const INLINE_WORKLET_CODE = `
 class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
     this._targetRate = 16000;
     this._chunkSamples = 1600; // 100ms at 16kHz
@@ -46,13 +80,23 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this._phase = 0;
     this._rmsAccum = 0;
     this._rmsCount = 0;
-    this._dcPrevIn = 0;
-    this._dcPrevOut = 0;
-    this._hpPrevIn = 0;
-    this._hpPrevOut = 0;
     const sr = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16000;
-    this._dcAlpha = 1 / (1 + (2 * Math.PI * 20) / sr);
-    this._hpAlpha = 1 / (1 + (2 * Math.PI * 85) / sr);
+    const rawFc = options && options.processorOptions && typeof options.processorOptions.highPassCutoffHz === 'number'
+      ? options.processorOptions.highPassCutoffHz
+      : 90;
+    const fc = Math.max(10, Math.min(sr * 0.45, rawFc));
+    const w0 = (2 * Math.PI * fc) / sr;
+    const cosW0 = Math.cos(w0);
+    const sinW0 = Math.sin(w0);
+    const alpha = sinW0 / Math.SQRT2;
+    const a0 = 1 + alpha;
+    this._b0 = ((1 + cosW0) / 2) / a0;
+    this._b1 = -(1 + cosW0) / a0;
+    this._b2 = ((1 + cosW0) / 2) / a0;
+    this._a1 = (-2 * cosW0) / a0;
+    this._a2 = (1 - alpha) / a0;
+    this._z1 = 0;
+    this._z2 = 0;
   }
 
   _pushSample(sample) {
@@ -92,33 +136,30 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       const raw = channel[i];
       if (!Number.isFinite(raw)) continue;
 
-      // 1st-order ~20Hz DC blocker on output PCM path
-      const s = this._dcAlpha * (this._dcPrevOut + raw - this._dcPrevIn);
-      this._dcPrevIn = raw;
-      this._dcPrevOut = s;
+      // 2nd-order Butterworth high-pass filter (Direct Form II Transposed)
+      // applied to BOTH output PCM and RMS energy to eliminate low-frequency rumble.
+      const filtered = this._b0 * raw + this._z1;
+      this._z1 = this._b1 * raw - this._a1 * filtered + this._z2;
+      this._z2 = this._b2 * raw - this._a2 * filtered;
 
-      // 1st-order ~85Hz high-pass filter for speech-band VAD RMS energy
-      const hp = this._hpAlpha * (this._hpPrevOut + raw - this._hpPrevIn);
-      this._hpPrevIn = raw;
-      this._hpPrevOut = hp;
-      this._rmsAccum += hp * hp;
+      this._rmsAccum += filtered * filtered;
       this._rmsCount++;
 
       if (ratio <= 1.001) {
-        this._pushSample(s);
+        this._pushSample(filtered);
         continue;
       }
 
       const nextPhase = this._phase + 1;
       if (nextPhase < ratio) {
-        this._sampleAccum += s;
+        this._sampleAccum += filtered;
         this._phase = nextPhase;
       } else {
         const remain = ratio - this._phase;
-        const avg = (this._sampleAccum + s * remain) / ratio;
+        const avg = (this._sampleAccum + filtered * remain) / ratio;
         this._pushSample(avg);
         const carry = nextPhase - ratio;
-        this._sampleAccum = s * carry;
+        this._sampleAccum = filtered * carry;
         this._phase = carry;
       }
     }
@@ -257,7 +298,10 @@ export class MobileAudioCapture {
   private peakRms = 0;
   private fallbackBufferingEnabled = true;
   private isPaused = false;
-  private readonly micGain = new AdaptiveMicGain();
+  private micGain = new AdaptiveMicGain({ mode: 'standard' });
+  private fallbackHpf: BiquadHighPassFilter | null = null;
+  private fallbackDownsampler: BoxcarDownsampler16k | null = null;
+  private telemetryFrames = 0;
 
   private readonly handleVisibilityChange = async () => {
     if (
@@ -306,10 +350,16 @@ export class MobileAudioCapture {
     this.isPaused = false;
     this.onWakeLockChange = onWakeLockChange;
     this.onInterruption = options?.onInterruption;
+    const profile: AudioCaptureProfile = options?.captureProfile ?? 'standard';
+    const profileConfig = getAudioCaptureProfileConfig(profile);
     this.recentPcmChunks = [];
     this.peakRms = 0;
     this.fallbackBufferingEnabled = true;
+    this.telemetryFrames = 0;
+    this.micGain = new AdaptiveMicGain({ mode: profile });
     this.micGain.reset();
+    this.fallbackHpf = null;
+    this.fallbackDownsampler = null;
 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('目前瀏覽器不支援麥克風錄音（請確認使用 HTTPS 網址開啟）。');
@@ -336,9 +386,9 @@ export class MobileAudioCapture {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: profileConfig.echoCancellation,
+          noiseSuppression: profileConfig.noiseSuppression,
+          autoGainControl: profileConfig.autoGainControl,
         },
       });
     } catch (err) {
@@ -415,7 +465,7 @@ export class MobileAudioCapture {
     const recordPcmFrame = (pcm16: Int16Array, rms: number) => {
       if (!this.isCapturing || this.aborted || this.isPaused || pcm16.length === 0) return;
       const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
-      const { pcm16: effectivePcm, rms: effectiveRms } = this.micGain.process(
+      const { pcm16: effectivePcm, rms: effectiveRms, gain } = this.micGain.process(
         pcm16,
         safeRms
       );
@@ -427,6 +477,25 @@ export class MobileAudioCapture {
           this.recentPcmChunks.shift();
         }
         this.recentPcmChunks.push(effectivePcm);
+      }
+      this.telemetryFrames++;
+      if (this.telemetryFrames % 20 === 0) {
+        let peak = 0;
+        for (let i = 0; i < effectivePcm.length; i++) {
+          const abs = Math.abs(effectivePcm[i]);
+          if (abs > peak) peak = abs;
+        }
+        const rawDb =
+          safeRms > 0 ? (20 * Math.log10(safeRms)).toFixed(1) : '-inf';
+        const outDb =
+          effectiveRms > 0 ? (20 * Math.log10(effectiveRms)).toFixed(1) : '-inf';
+        logAudioCapture('telemetry', {
+          profile,
+          rawDb,
+          outDb,
+          gain: gain.toFixed(2),
+          peak,
+        });
       }
       onChunk(createLazyPcmChunk(effectivePcm, effectiveRms));
     };
@@ -447,7 +516,12 @@ export class MobileAudioCapture {
         }
         this.workletNode = new AudioWorkletNode(
           audioCtx,
-          'pcm-16k-capture-processor'
+          'pcm-16k-capture-processor',
+          {
+            processorOptions: {
+              highPassCutoffHz: profileConfig.highPassCutoffHz,
+            },
+          }
         );
         this.workletNode.port.onmessage = (
           ev: MessageEvent<{ pcmBuffer: ArrayBuffer; rms: number }>
@@ -476,17 +550,50 @@ export class MobileAudioCapture {
       this.workletNode.connect(this.silentGainNode);
     } else if (this.sourceNode && this.silentGainNode) {
       const sampleRate = audioCtx.sampleRate;
+      const hpf = new BiquadHighPassFilter(profileConfig.highPassCutoffHz);
+      const downsampler = new BoxcarDownsampler16k(16000);
+      this.fallbackHpf = hpf;
+      this.fallbackDownsampler = downsampler;
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processor.onaudioprocess = (e: AudioProcessingEvent) => {
         if (!this.isCapturing || this.aborted) return;
         const input = e.inputBuffer.getChannelData(0);
-        const { pcm16, rms } = downsampleTo16kInt16(input, sampleRate, 16000);
+        const filtered = hpf.processBuffer(input, sampleRate);
+        let sumSq = 0;
+        for (let i = 0; i < filtered.length; i++) {
+          const s = filtered[i];
+          sumSq += s * s;
+        }
+        const rms =
+          filtered.length > 0
+            ? Math.min(1, Math.sqrt(sumSq / filtered.length) * RMS_DISPLAY_GAIN)
+            : 0;
+        const pcm16 = downsampler.process(filtered, sampleRate);
         recordPcmFrame(pcm16, rms);
       };
       this.sourceNode.connect(processor);
       processor.connect(this.silentGainNode);
       this.fallbackNode = processor;
     }
+
+    const firstTrack = stream.getTracks()[0];
+    const trackSettings =
+      firstTrack && typeof firstTrack.getSettings === 'function'
+        ? firstTrack.getSettings()
+        : undefined;
+    logAudioCapture('start', {
+      profile,
+      hpfHz: profileConfig.highPassCutoffHz,
+      engine: workletLoaded ? 'worklet' : 'scriptProcessor',
+      ctxRate: audioCtx.sampleRate,
+      reqEc: profileConfig.echoCancellation,
+      reqNs: profileConfig.noiseSuppression,
+      reqAgc: profileConfig.autoGainControl,
+      actEc: trackSettings?.echoCancellation,
+      actNs: trackSettings?.noiseSuppression,
+      actAgc: trackSettings?.autoGainControl,
+      actRate: trackSettings?.sampleRate,
+    });
 
     await this.acquireWakeLock();
     if (this.aborted) {
@@ -593,7 +700,12 @@ export class MobileAudioCapture {
     this.isCapturing = false;
     this.isPaused = false;
     this.wasInterrupted = false;
+    this.telemetryFrames = 0;
     this.micGain.reset();
+    this.fallbackHpf?.reset();
+    this.fallbackHpf = null;
+    this.fallbackDownsampler?.reset();
+    this.fallbackDownsampler = null;
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     if (this.audioCtxStateCleanup) {

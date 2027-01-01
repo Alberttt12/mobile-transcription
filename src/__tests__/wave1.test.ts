@@ -28,7 +28,7 @@ function makeSeg(id = 's1', verbatimText = 'Hello world.'): TranscriptSegment {
 }
 
 describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
-  it('LiveVadStreamGate adapts upward to sustained 0.06 noise, unlocks, detects 0.22 speech, and recovers on quiet', () => {
+  it('LiveVadStreamGate adapts upward to sustained 0.032 office noise, unlocks, detects 0.22 speech, and recovers on quiet', () => {
     let pauses = 0;
     const gate = new LiveVadStreamGate({
       onForwardChunk: () => {},
@@ -43,9 +43,9 @@ describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
     }
     expect(gate.getStats().isSpeaking).toBe(true);
 
-    // Sustained noisy cafe / AC floor (rms = 0.06) should adapt upward and unlock
+    // Sustained moderate office / AC floor (rms = 0.032) adapts upward and unlocks
     for (let i = 0; i < 320; i++) {
-      gate.processChunk({ base64Pcm: 'noise', rms: 0.06 });
+      gate.processChunk({ base64Pcm: 'noise', rms: 0.032 });
     }
     expect(pauses).toBeGreaterThanOrEqual(1);
     expect(gate.getStats().isSpeaking).toBe(false);
@@ -56,7 +56,7 @@ describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
 
     // Pause in the noisy environment unlocks again
     for (let i = 0; i < 20; i++) {
-      gate.processChunk({ base64Pcm: 'noise-tail', rms: 0.06 });
+      gate.processChunk({ base64Pcm: 'noise-tail', rms: 0.032 });
     }
     expect(gate.getStats().isSpeaking).toBe(false);
 
@@ -68,7 +68,7 @@ describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
     expect(gate.getStats().isSpeaking).toBe(true);
   });
 
-  it('EcoVadSegmenter adapts upward to sustained 0.06 noise, cuts utterance, and recovers threshold on quiet', () => {
+  it('EcoVadSegmenter adapts upward to sustained 0.032 office noise, cuts utterance, and recovers threshold on quiet', () => {
     const emitted: Array<{ durationMs: number }> = [];
     const chunk = new Int16Array(1600).fill(500);
     const segmenter = new EcoVadSegmenter({
@@ -84,7 +84,7 @@ describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
 
     for (let i = 0; i < 320; i++) {
       t += 100;
-      segmenter.processChunk({ pcm16: chunk, rms: 0.06 }, t);
+      segmenter.processChunk({ pcm16: chunk, rms: 0.032 }, t);
     }
     expect(emitted.length).toBeGreaterThanOrEqual(1);
     expect(segmenter.getStats().isSpeaking).toBe(false);
@@ -97,7 +97,7 @@ describe('Wave 1: High-Noise Adaptive VAD Anti-Lock-On', () => {
     // Pause in noise cuts cleanly
     for (let i = 0; i < 20; i++) {
       t += 100;
-      segmenter.processChunk({ pcm16: chunk, rms: 0.06 }, t);
+      segmenter.processChunk({ pcm16: chunk, rms: 0.032 }, t);
     }
     expect(segmenter.getStats().isSpeaking).toBe(false);
 
@@ -273,7 +273,7 @@ describe('Wave 1: MobileAudioCapture Constraints & Lazy Fallback Buffering', () 
     vi.restoreAllMocks();
   });
 
-  it('requests echoCancellation: false and stops retaining PCM frames after disableFallbackBuffering()', async () => {
+  it('requests standard (EC/NS/AGC true) by default, broadcast (all false) when selected, and stops retaining PCM frames after disableFallbackBuffering()', async () => {
     const getUserMediaSpy = vi.fn(async () => ({
       getTracks: () => [
         {
@@ -343,13 +343,16 @@ describe('Wave 1: MobileAudioCapture Constraints & Lazy Fallback Buffering', () 
       expect(getUserMediaSpy).toHaveBeenCalledWith({
         audio: expect.objectContaining({
           channelCount: 1,
-          echoCancellation: false,
+          echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         }),
       });
 
-      const loudFrame = new Float32Array(1600).fill(0.3);
+      const loudFrame = new Float32Array(1600);
+      for (let i = 0; i < loudFrame.length; i++) {
+        loudFrame[i] = 0.3 * Math.sin((2 * Math.PI * 400 * i) / 16000);
+      }
       processorRef.current?.onaudioprocess?.({
         inputBuffer: { getChannelData: () => loudFrame },
       });
@@ -368,6 +371,19 @@ describe('Wave 1: MobileAudioCapture Constraints & Lazy Fallback Buffering', () 
       expect(receivedChunks).toHaveLength(2); // still delivered to live/eco consumer
       expect(capture.hasAudibleSignal()).toBe(false);
       expect(capture.exportFallbackWavBase64()).toBeNull();
+
+      await capture.stop();
+
+      // Broadcast profile disables browser EC/NS/AGC
+      await capture.start(() => {}, undefined, { captureProfile: 'broadcast' });
+      expect(getUserMediaSpy).toHaveBeenLastCalledWith({
+        audio: expect.objectContaining({
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        }),
+      });
 
       await capture.stop();
     } finally {

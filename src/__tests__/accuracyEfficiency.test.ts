@@ -108,8 +108,8 @@ describe('Anti-Lock-On Adaptive VAD', () => {
     }
     expect(gate.getStats().isSpeaking).toBe(true);
 
-    // Background noise rises to 0.025 (initially above sustainThreshold ~0.014)
-    for (let i = 0; i < 150; i++) {
+    // Background noise rises to 0.025 (window 1 contains the initial 0.25 spike; ~255 frames adapt + 14-frame hangover)
+    for (let i = 0; i < 280; i++) {
       gate.processChunk({ base64Pcm: 'fan', rms: 0.025 });
     }
 
@@ -127,7 +127,7 @@ describe('Anti-Lock-On Adaptive VAD', () => {
     for (let i = 1; i <= 5; i++) {
       segmenter.processChunk({ pcm16: chunk, rms: 0.25 }, i * 100);
     }
-    for (let i = 6; i <= 160; i++) {
+    for (let i = 6; i <= 285; i++) {
       segmenter.processChunk({ pcm16: chunk, rms: 0.025 }, i * 100);
     }
 
@@ -226,7 +226,7 @@ describe('GeminiLiveTranscriber Accuracy & Latency Upgrades', () => {
     await connectP;
 
     vi.setSystemTime(10_000);
-    transcriber.sendPcmChunk('AAAA', 0.25); // starts utterance at 10_000
+    transcriber.sendPcmChunk('AAAA', 0.25);
     await vi.advanceTimersByTimeAsync(3_500);
     cb?.onmessage({
       serverContent: {
@@ -242,6 +242,11 @@ describe('GeminiLiveTranscriber Accuracy & Latency Upgrades', () => {
 
     vi.setSystemTime(12_000);
     transcriber.sendPcmChunk('BBBB', 0.25);
+    cb?.onmessage({
+      serverContent: {
+        interimInputTranscription: { text: 'The silence' },
+      },
+    } as unknown as LiveServerMessage);
     vi.setSystemTime(16_000);
     cb?.onmessage({
       serverContent: {
